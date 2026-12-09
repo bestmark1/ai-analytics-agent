@@ -30,7 +30,10 @@ import tea_tasting as tt
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_slice  # noqa: E402
 import query_ro  # noqa: E402
+
+SAFE_NA_VALUES = ["", "NULL", "null", "NaN", "nan", "N/A", "n/a", "#N/A"]
 
 
 def _wilson_bounds(k: float, n: int, z: float) -> tuple[float, float]:
@@ -46,6 +49,7 @@ def _guardrail_bound(
     g_ctrl: pd.Series,
     g_treat: pd.Series,
     direction: str = "upper_is_bad",
+    limit: float | None = None,
 ) -> tuple[float, str, str | None]:
     """Return (one_sided_95_bound, method, failure_reason_if_unverifiable).
 
@@ -56,7 +60,11 @@ def _guardrail_bound(
     n_c, n_t = len(g_ctrl), len(g_treat)
     ctrl_vals = set(g_ctrl.unique().tolist())
     treat_vals = set(g_treat.unique().tolist())
-    is_binary = (ctrl_vals | treat_vals) <= {0.0, 1.0}
+    all_vals = ctrl_vals | treat_vals
+    # Do not treat an all-zero continuous/monetary guardrail (e.g. refund_usd with limit=5.0) as a binary proportion
+    is_binary = (all_vals <= {0.0, 1.0}) and (
+        1.0 in all_vals or (limit is not None and abs(limit) < 1.0)
+    )
 
     if is_binary:
         p_c = float(g_ctrl.mean())
@@ -123,11 +131,41 @@ def evaluate_ab(
             "code": "INVALID_DIRECTION",
             "detail": f"Invalid guardrail_direction={guardrail_direction!r}. Use 'upper_is_bad' or 'lower_is_bad'.",
         }
+    if not np.isfinite(business_floor):
+        return {
+            "status": "FAIL",
+            "code": "INVALID_BUSINESS_FLOOR",
+            "detail": f"business_floor must be finite (got {business_floor!r}).",
+        }
+    if primary_direction == "lower_is_better" and business_floor > 0:
+        return {
+            "status": "FAIL",
+            "code": "INVALID_BUSINESS_FLOOR",
+            "detail": (
+                f"effect = treatment - control; for primary_direction='lower_is_better', "
+                f"business_floor must be <= 0 (got {business_floor:+.4g}, e.g. use -5.0 for a >=5 unit reduction)."
+            ),
+        }
+    if primary_direction == "higher_is_better" and business_floor < 0:
+        return {
+            "status": "FAIL",
+            "code": "INVALID_BUSINESS_FLOOR",
+            "detail": (
+                f"effect = treatment - control; for primary_direction='higher_is_better', "
+                f"business_floor must be >= 0 (got {business_floor:+.4g})."
+            ),
+        }
     if (guardrail_col is None) != (guardrail_limit is None):
         return {
             "status": "FAIL",
             "code": "INCOMPLETE_GUARDRAIL_SPEC",
             "detail": "Provide both guardrail_col and guardrail_limit together (cannot evaluate safety with only one).",
+        }
+    if guardrail_limit is not None and not np.isfinite(guardrail_limit):
+        return {
+            "status": "FAIL",
+            "code": "INVALID_GUARDRAIL_LIMIT",
+            "detail": f"guardrail_limit must be finite (got {guardrail_limit!r}).",
         }
     if (ratio_num is None) != (ratio_den is None):
         return {
@@ -167,6 +205,13 @@ def evaluate_ab(
                     "Leaving NULLs from LEFT JOIN silently drops non-converting units and breaks ITT — "
                     f"use COALESCE({col}, 0) for confirmed zeros."
                 ),
+            }
+        vals_arr = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+        if not np.isfinite(vals_arr).all():
+            return {
+                "status": "FAIL",
+                "code": "NON_FINITE_IN_METRIC",
+                "detail": f"Metric column '{col}' contains non-numeric or +/-inf values.",
             }
 
     if df[unit_col].isna().any():
@@ -243,6 +288,16 @@ def evaluate_ab(
     n_treat = int((work[variant_col] == treatment).sum())
     if n_ctrl < 2 or n_treat < 2:
         return {"status": "FAIL", "code": "INSUFFICIENT_SAMPLE", "detail": f"Too few units: {control}={n_ctrl}, {treatment}={n_treat}."}
+
+    if ratio_num and ratio_den:
+        den_ctrl = float(work.loc[work[variant_col] == control, ratio_den].astype(float).sum())
+        den_treat = float(work.loc[work[variant_col] == treatment, ratio_den].astype(float).sum())
+        if den_ctrl == 0.0 or den_treat == 0.0:
+            return {
+                "status": "FAIL",
+                "code": "ZERO_RATIO_DENOMINATOR",
+                "detail": f"Ratio denominator '{ratio_den}' sums to zero (control={den_ctrl}, treatment={den_treat}).",
+            }
 
     # 2. Configure tea-tasting experiment
     metrics_spec: dict = {
@@ -331,9 +386,17 @@ def evaluate_ab(
                     f"(control={nan_ctrl}, treatment={nan_treat}). Impute/verify missing guardrail coverage before launch decision."
                 ),
             }
+        if not (np.isfinite(g_ctrl.to_numpy()).all() and np.isfinite(g_treat.to_numpy()).all()):
+            return {
+                "status": "FAIL",
+                "code": "NON_FINITE_IN_METRIC",
+                "detail": f"Guardrail '{guardrail_col}' contains +/-inf values.",
+            }
         guardrail_checked = True
         g_diff = float(g_treat.mean() - g_ctrl.mean())
-        g_bound95, g_method, unverifiable_reason = _guardrail_bound(g_ctrl, g_treat, direction=guardrail_direction)
+        g_bound95, g_method, unverifiable_reason = _guardrail_bound(
+            g_ctrl, g_treat, direction=guardrail_direction, limit=guardrail_limit
+        )
         if unverifiable_reason is not None:
             safety_passed = False
             launch_blocked_reason = unverifiable_reason
@@ -416,23 +479,35 @@ def main() -> int:
     parser.add_argument("--expected-ratio", default="0.5,0.5")
     parser.add_argument("--srm-alpha", type=float, default=0.001)
     parser.add_argument("--itt-registry-table", default=None, help="Optional assignment table in DuckDB to enforce full ITT")
+    parser.add_argument(
+        "--itt-registry-sql",
+        default=None,
+        help="Optional read-only SELECT returning (unit_col, variant_col) for ITT registry (e.g. excluding test users)",
+    )
     parser.add_argument("--itt-registry-csv", type=Path, default=None, help="Optional assignment registry CSV (unit_col, variant_col) for --csv mode")
     parser.add_argument("--itt-experiment-id", default=None, help="Optional experiment_id filter in assignment table/CSV")
     args = parser.parse_args()
 
     expected_assignments: dict | None = None
     if args.csv:
-        if args.itt_registry_table:
+        if args.itt_registry_table or args.itt_registry_sql:
             print(json.dumps({
                 "status": "FAIL",
                 "code": "INVALID_ARGS",
-                "detail": "--itt-registry-table requires --db (use --itt-registry-csv with --csv).",
+                "detail": "--itt-registry-table / --itt-registry-sql require --db (use --itt-registry-csv with --csv).",
             }, ensure_ascii=False, indent=2))
             return 2
-        df = pd.read_csv(args.csv)
+        df = pd.read_csv(args.csv, keep_default_na=False, na_values=SAFE_NA_VALUES)
         if args.itt_registry_csv:
-            reg_df = pd.read_csv(args.itt_registry_csv)
-            if args.itt_experiment_id and "experiment_id" in reg_df.columns:
+            reg_df = pd.read_csv(args.itt_registry_csv, keep_default_na=False, na_values=SAFE_NA_VALUES)
+            if args.itt_experiment_id:
+                if "experiment_id" not in reg_df.columns:
+                    print(json.dumps({
+                        "status": "FAIL",
+                        "code": "MISSING_COLUMN",
+                        "detail": "Registry CSV missing 'experiment_id' column required by --itt-experiment-id.",
+                    }, ensure_ascii=False, indent=2))
+                    return 2
                 reg_df = reg_df.loc[reg_df["experiment_id"] == args.itt_experiment_id]
             for req_c in (args.unit_col, args.variant_col):
                 if req_c not in reg_df.columns:
@@ -459,10 +534,52 @@ def main() -> int:
         if not ok:
             print(json.dumps({"status": "BLOCKED", "reason": reason}, ensure_ascii=False, indent=2))
             return 2
+        if args.itt_registry_sql:
+            ok_reg, reason_reg, _ = query_ro.validate_sql_ast(args.itt_registry_sql, allowed)
+            if not ok_reg:
+                print(json.dumps({"status": "BLOCKED", "reason": f"Registry SQL blocked: {reason_reg}"}, ensure_ascii=False, indent=2))
+                return 2
         con = duckdb.connect(str(args.db), read_only=True, config={"enable_external_access": False})
         try:
+            check_slice.apply_session_timezone(con, cfg.get("timezone"))
+            existing_tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+            wm_table = cfg.get("data_checks", {}).get("watermark_table", "_watermarks")
+            if wm_table in existing_tables and query_ro.IDENT_RE.fullmatch(wm_table):
+                sampled_rows = con.execute(
+                    f'SELECT source_name FROM "{wm_table}" WHERE is_sampled = true'
+                ).fetchall()
+                if sampled_rows:
+                    srcs = [r[0] for r in sampled_rows]
+                    print(json.dumps({
+                        "status": "BLOCKED",
+                        "code": "SAMPLED_DATA",
+                        "detail": f"Cannot evaluate A/B launch on sampled snapshot (sources={srcs}).",
+                    }, ensure_ascii=False, indent=2))
+                    return 2
+
             df = con.execute(args.sql).df()
-            if args.itt_registry_table:
+            if args.itt_registry_sql:
+                reg_df = con.execute(args.itt_registry_sql).df()
+                for req_c in (args.unit_col, args.variant_col):
+                    if req_c not in reg_df.columns:
+                        print(json.dumps({
+                            "status": "FAIL",
+                            "code": "MISSING_COLUMN",
+                            "detail": f"Registry SQL missing column '{req_c}'.",
+                        }, ensure_ascii=False, indent=2))
+                        return 2
+                rows = list(zip(reg_df[args.unit_col].tolist(), reg_df[args.variant_col].tolist()))
+                expected_assignments = {}
+                for uid, var in rows:
+                    if uid in expected_assignments and expected_assignments[uid] != var:
+                        print(json.dumps({
+                            "status": "FAIL",
+                            "code": "REGISTRY_CONFLICT",
+                            "detail": f"Registry SQL assigns conflicting variants to {args.unit_col}={uid!r}.",
+                        }, ensure_ascii=False, indent=2))
+                        return 2
+                    expected_assignments[uid] = var
+            elif args.itt_registry_table:
                 if args.itt_registry_table not in allowed:
                     print(json.dumps({"status": "BLOCKED", "reason": f"Registry table '{args.itt_registry_table}' not in allowed_tables"}, ensure_ascii=False))
                     return 2

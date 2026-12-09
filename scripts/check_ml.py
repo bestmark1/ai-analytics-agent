@@ -39,6 +39,12 @@ CMP_OPS = {
     ast.Gt: operator.gt,
     ast.GtE: operator.ge,
 }
+def _safe_fillna(x, v):
+    if isinstance(x, pd.Series):
+        return x.fillna(v)
+    return np.where(pd.isna(x), v, x)
+
+
 SAFE_FUNCS = {
     "log1p": np.log1p,
     "sqrt": np.sqrt,
@@ -49,7 +55,7 @@ SAFE_FUNCS = {
     "where": np.where,
     "sin": np.sin,
     "cos": np.cos,
-    "fillna": lambda x, v: x.fillna(v),
+    "fillna": _safe_fillna,
 }
 
 
@@ -59,7 +65,27 @@ def _parse_time_series(series: pd.Series) -> pd.Series:
         as_str = non_null.astype(str)
         if as_str.str.fullmatch(r"\d{8}").all():
             return pd.to_datetime(series.astype("Int64").astype(str), format="%Y%m%d", errors="coerce")
-    return pd.to_datetime(series, errors="coerce")
+    parsed = pd.to_datetime(series, errors="coerce")
+    if parsed.dtype == object and len(non_null) > 0:
+        parsed = pd.to_datetime(series, utc=True, errors="coerce")
+    return parsed
+
+
+def _normalize_group_values(series: pd.Series) -> set[str]:
+    out: set[str] = set()
+    for val in series.dropna():
+        if isinstance(val, (bool, np.bool_)):
+            out.add(str(bool(val)).lower())
+        elif isinstance(val, (int, np.integer)):
+            out.add(str(int(val)))
+        elif isinstance(val, (float, np.floating)):
+            if np.isfinite(val) and float(val).is_integer():
+                out.add(str(int(val)))
+            else:
+                out.add(str(val))
+        else:
+            out.add(str(val).strip())
+    return out
 
 
 def check_split_leaks(
@@ -118,19 +144,50 @@ def check_split_leaks(
             ),
         })
 
-    tr_ready = tr_series.max()
-    va_start = va_series.min()
+    if pd.api.types.is_datetime64_any_dtype(tr_series) and pd.api.types.is_datetime64_any_dtype(va_series):
+        tr_tz = tr_series.dt.tz
+        va_tz = va_series.dt.tz
+        if (tr_tz is None) != (va_tz is None):
+            warnings.append(
+                "Mixed timezone-aware and timezone-naive timestamps detected; normalized naive timestamps as UTC for boundary comparison."
+            )
+            tr_series = tr_series.dt.tz_localize("UTC") if tr_tz is None else tr_series.dt.tz_convert("UTC")
+            va_series = va_series.dt.tz_localize("UTC") if va_tz is None else va_series.dt.tz_convert("UTC")
+        elif tr_tz is not None and va_tz is not None and str(tr_tz) != str(va_tz):
+            tr_series = tr_series.dt.tz_convert("UTC")
+            va_series = va_series.dt.tz_convert("UTC")
+
+    try:
+        tr_ready = tr_series.max()
+        va_start = va_series.min()
+    except TypeError as exc:
+        tr_ready = pd.NaT
+        va_start = pd.NaT
+        failures.append({
+            "code": "INVALID_TIMESTAMP",
+            "detail": f"Could not compare timestamps due to incompatible types: {exc}",
+        })
+
     if pd.isna(tr_ready) or pd.isna(va_start):
         if not any(f["code"] == "INVALID_TIMESTAMP" for f in failures):
             failures.append({
                 "code": "INVALID_TIMESTAMP",
                 "detail": f"Could not determine temporal bounds (train_max={tr_ready}, valid_min={va_start}).",
             })
-    elif tr_ready >= va_start:
-        failures.append({
-            "code": "TEMPORAL_OVERLAP",
-            "detail": f"train.{effective_ready_col}.max() ({tr_ready}) >= valid.{timestamp_col}.min() ({va_start})",
-        })
+    else:
+        try:
+            has_overlap = bool(tr_ready >= va_start)
+        except TypeError as exc:
+            has_overlap = False
+            failures.append({
+                "code": "INVALID_TIMESTAMP",
+                "detail": f"Incompatible timestamp bounds: {exc}",
+            })
+        if has_overlap:
+            failures.append({
+                "code": "TEMPORAL_OVERLAP",
+                "detail": f"train.{effective_ready_col}.max() ({tr_ready}) >= valid.{timestamp_col}.min() ({va_start})",
+            })
 
     group_checked = False
     if group_col:
@@ -145,7 +202,7 @@ def check_split_leaks(
                     "code": "NULL_GROUP_ID",
                     "detail": f"Column '{group_col}' contains NULL values (train={tr_g_na}, valid={va_g_na}).",
                 })
-            overlap = len(set(train[group_col].dropna()) & set(valid[group_col].dropna()))
+            overlap = len(_normalize_group_values(train[group_col]) & _normalize_group_values(valid[group_col]))
             if overlap > 0:
                 failures.append({
                     "code": "GROUP_LEAKAGE",
@@ -196,11 +253,22 @@ def compute_dsl_expression(
     if len(list(ast.walk(tree))) > 100:
         raise ValueError("Expression exceeds 100 AST nodes.")
 
+    def _is_disallowed_binop_operand(val) -> bool:
+        if isinstance(val, str):
+            return True
+        if isinstance(val, pd.Series):
+            return not (pd.api.types.is_numeric_dtype(val) or pd.api.types.is_bool_dtype(val))
+        if isinstance(val, np.ndarray):
+            return not (np.issubdtype(val.dtype, np.number) or np.issubdtype(val.dtype, np.bool_))
+        return False
+
     def _eval(node):
         if isinstance(node, ast.Expression):
             return _eval(node.body)
-        if isinstance(node, ast.Constant) and type(node.value) in (int, float, str):
-            if isinstance(node.value, (int, float)) and (not np.isfinite(node.value) or abs(node.value) > 1e6):
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float, str, bool):
+            if not isinstance(node.value, bool) and isinstance(node.value, (int, float)) and (
+                not np.isfinite(node.value) or abs(node.value) > 1e6
+            ):
                 raise ValueError("Constant out of allowed finite range.")
             return node.value
         if isinstance(node, ast.Name) and node.id in allowed_cols:
@@ -208,11 +276,13 @@ def compute_dsl_expression(
         if isinstance(node, ast.BinOp) and type(node.op) in BIN_OPS:
             left = _eval(node.left)
             right = _eval(node.right)
-            if isinstance(left, str) or isinstance(right, str):
-                raise ValueError("Arithmetic/bitwise operators on string constants are forbidden in DSL.")
+            if _is_disallowed_binop_operand(left) or _is_disallowed_binop_operand(right):
+                raise ValueError("Arithmetic/bitwise operators require numeric or boolean operands in DSL.")
             return BIN_OPS[type(node.op)](left, right)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
             val = _eval(node.operand)
+            if _is_disallowed_binop_operand(val):
+                raise ValueError("Unary arithmetic operators require numeric or boolean operands in DSL.")
             return val if isinstance(node.op, ast.UAdd) else -val
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in CMP_OPS:
             return CMP_OPS[type(node.ops[0])](_eval(node.left), _eval(node.comparators[0]))
@@ -314,10 +384,32 @@ def paired_cluster_bootstrap(
     }
 
 
+def _normalize_judge_label(series: pd.Series) -> pd.Series:
+    def _norm(v) -> str:
+        if isinstance(v, (bool, np.bool_)):
+            return "1" if v else "0"
+        if isinstance(v, (int, np.integer)):
+            return str(int(v))
+        if isinstance(v, (float, np.floating)):
+            if np.isfinite(v) and float(v).is_integer():
+                return str(int(v))
+            return str(v)
+        s = str(v).strip().lower()
+        if s == "0.0":
+            return "0"
+        if s == "1.0":
+            return "1"
+        return s
+
+    return series.map(_norm)
+
+
 def evaluate_judge(df: pd.DataFrame, gold_col: str = "gold_relevant", pred_col: str = "label") -> dict:
     for col in (gold_col, pred_col):
         if col not in df.columns:
             return {"status": "FAIL", "reason": f"Column '{col}' not found."}
+    if len(df) == 0:
+        return {"status": "FAIL", "reason": "Input dataframe is empty."}
     if df[gold_col].isna().any() or df[pred_col].isna().any():
         return {
             "status": "FAIL",
@@ -326,8 +418,8 @@ def evaluate_judge(df: pd.DataFrame, gold_col: str = "gold_relevant", pred_col: 
                 f"(gold_na={int(df[gold_col].isna().sum())}, pred_na={int(df[pred_col].isna().sum())})."
             ),
         }
-    gold = df[gold_col].astype(str).str.strip().str.lower()
-    pred = df[pred_col].astype(str).str.strip().str.lower()
+    gold = _normalize_judge_label(df[gold_col])
+    pred = _normalize_judge_label(df[pred_col])
     valid_labels = {"0", "1", "unknown"}
     bad_gold = sorted(set(gold) - valid_labels)
     if bad_gold:

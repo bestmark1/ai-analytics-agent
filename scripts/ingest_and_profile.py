@@ -52,18 +52,20 @@ INJECTION_RE = re.compile(
     re.IGNORECASE,
 )
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ISO_TS_NAIVE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$")
 ISO_DATE_OR_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
 PHONE_RE = re.compile(r"^(?:\+\d[\d\s().-]{8,18}\d|\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{2,4}(?:[\s.-]\d{2})?)$")
 LEADING_ZERO_RE = re.compile(r"^[+-]?0\d+$")
 INT_STR_RE = re.compile(r"^[+-]?\d+$")
 FLOAT_STR_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
 INT64_MIN, INT64_MAX = -(1 << 63), (1 << 63) - 1
-PII_COL_TOKENS = ("email", "e_mail", "mail", "phone", "mobile", "tel", "passport", "ssn", "secret", "password", "token")
+PII_COL_TOKENS = ("email", "e_mail", "mail", "phone", "mobile", "tel", "msisdn", "passport", "ssn", "secret", "password", "token")
 FUTURE_HORIZON_TOKENS = ("expir", "valid_to", "valid_until", "contract_end", "due_date", "maturity", "deadline")
 
 
 def _infer_safe_csv_dtypes(df: pd.DataFrame) -> pd.DataFrame:
-    """Convert raw string CSV columns while preserving leading-zero keys and exact 64-bit integer IDs."""
+    """Convert raw string CSV/Excel columns while preserving leading-zero keys, 64-bit IDs, and ISO dates."""
     out = df.copy()
     for col in out.columns:
         s = out[col]
@@ -89,6 +91,16 @@ def _infer_safe_csv_dtypes(df: pd.DataFrame) -> pd.DataFrame:
             finite_mask = num.dropna().to_numpy(dtype=float)
             if len(finite_mask) == len(non_null) and np.isfinite(finite_mask).all():
                 out[col] = num
+            continue
+        if non_null.str.fullmatch(ISO_DATE_RE).all():
+            dt_parsed = pd.to_datetime(s, format="%Y-%m-%d", errors="coerce")
+            if dt_parsed.notna().sum() == len(non_null):
+                out[col] = dt_parsed.dt.date
+            continue
+        if non_null.str.fullmatch(ISO_TS_NAIVE_RE).all():
+            ts_parsed = pd.to_datetime(s, format="mixed", errors="coerce")
+            if ts_parsed.notna().sum() == len(non_null):
+                out[col] = ts_parsed
     return out
 
 
@@ -212,10 +224,12 @@ def _ingest_local_file(
         sheets = pd.read_excel(
             file_path,
             sheet_name=None,
+            dtype=str,
             keep_default_na=False,
             na_values=SAFE_NA_VALUES,
         )
-        for sheet_name, df in sheets.items():
+        for sheet_name, raw_df in sheets.items():
+            df = _infer_safe_csv_dtypes(raw_df)
             tname = stem if len(sheets) == 1 else _sanitize_table_name(f"{stem}_{sheet_name}")
             _register_table_source(table_sources, tname, f"{file_path.name}::{sheet_name}")
             _write_df(con, tname, df)
@@ -454,11 +468,14 @@ def profile_duckdb(
                     )
                     cinfo["empty_list_count"] = empty_cnt
 
-            # Numeric bounds & negative-value check (catches returns, refunds, bad-debt adjustments)
+            # Numeric bounds & negative-value check (skip PII columns like numeric phone numbers)
+            is_pii_col = any(tok in col_low for tok in PII_COL_TOKENS)
+            if is_pii_col:
+                cinfo["pii_redacted"] = True
             is_numeric = (not is_complex) and any(
                 k in col_upper for k in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "NUMERIC", "REAL")
             )
-            if is_numeric and row_count > 0 and not is_key_like:
+            if is_numeric and row_count > 0 and not is_key_like and not is_pii_col:
                 num_stats = con.execute(
                     f"SELECT MIN({c_ident}), MAX({c_ident}), "
                     f"COUNT(*) FILTER (WHERE {c_ident} < 0), "
@@ -530,7 +547,7 @@ def profile_duckdb(
                                 "— use TRIM() before JOIN or GROUP BY"
                             ),
                         })
-                    if bad_num_cnt > 0 and (num_ok_cnt / non_null_cnt) >= 0.70:
+                    if bad_num_cnt > 0 and (num_ok_cnt / non_null_cnt) >= 0.70 and not is_pii_col:
                         sample_bad = [
                             r[0]
                             for r in con.execute(
@@ -539,23 +556,28 @@ def profile_duckdb(
                                 "LIMIT 3"
                             ).fetchall()
                         ]
-                        sample_bad = [
-                            "[SANITIZED: instruction-like text]" if INJECTION_RE.search(str(v)) else v
-                            for v in sample_bad
-                        ]
+                        redacted_bad: list[str] = []
+                        for v in sample_bad:
+                            sv = str(v).strip()
+                            if INJECTION_RE.search(sv):
+                                redacted_bad.append("[SANITIZED: instruction-like text]")
+                            elif EMAIL_RE.fullmatch(sv) or (not ISO_DATE_OR_TS_RE.fullmatch(sv) and PHONE_RE.fullmatch(sv)):
+                                redacted_bad.append("[REDACTED: pii]")
+                            else:
+                                redacted_bad.append(v)
                         cinfo["non_numeric_sentinel_count"] = bad_num_cnt
-                        cinfo["non_numeric_sentinel_examples"] = sample_bad
+                        cinfo["non_numeric_sentinel_examples"] = redacted_bad
                         profile["detected_traps"].append({
                             "code": "NUMERIC_STRING_WITH_SENTINELS",
                             "table": tbl,
                             "column": col_name,
                             "detail": (
                                 f"{tbl}.{col_name} is stored as {col_type} despite {num_ok_cnt}/{non_null_cnt} numeric values "
-                                f"because of {bad_num_cnt} non-numeric sentinels (e.g. {sample_bad}) "
+                                f"because of {bad_num_cnt} non-numeric sentinels (e.g. {redacted_bad}) "
                                 "— inspect locale/units (decimal comma vs thousands comma, % scaling) before cleaning and TRY_CAST AS DOUBLE"
                             ),
                         })
-                    elif fmt_num_cnt > 0 and (num_ok_cnt / non_null_cnt) >= 0.70:
+                    elif fmt_num_cnt > 0 and (num_ok_cnt / non_null_cnt) >= 0.70 and not is_pii_col:
                         cinfo["formatted_numeric_count"] = fmt_num_cnt
                         profile["detected_traps"].append({
                             "code": "FORMATTED_NUMERIC_STRING",
@@ -571,7 +593,11 @@ def profile_duckdb(
             is_bio_date = any(tok in col_low for tok in ("birth", "dob"))
             is_future_name = any(tok in col_low for tok in FUTURE_HORIZON_TOKENS)
             is_temporal = (not is_complex) and (not is_bio_date) and any(k in col_upper for k in ("DATE", "TIMESTAMP"))
-            if (not is_complex) and (not is_bio_date) and not is_temporal and any(k in col_low for k in ("_at", "date", "timestamp", "ts")):
+            is_temporal_name = (
+                col_low in {"dt", "day", "created", "updated"}
+                or any(k in col_low for k in ("_at", "date", "timestamp", "ts", "_time"))
+            )
+            if (not is_complex) and (not is_bio_date) and not is_temporal and is_temporal_name:
                 # Check if string column parses as timestamps
                 sample_ok = con.execute(
                     f"SELECT COUNT(*) FROM {t_ident} WHERE TRY_CAST({c_ident} AS TIMESTAMP) IS NOT NULL"
@@ -596,39 +622,54 @@ def profile_duckdb(
                     f"GROUP BY 1 ORDER BY 1"
                 ).fetchall()
                 if daily:
-                    last_day = daily[-1][0]
-                    is_future_horizon = is_future_name or (last_day > today_limit)
+                    total_valid_rows = sum(r[1] for r in daily)
+                    future_rows = sum(r[1] for r in daily if r[0] > today_limit)
+                    is_future_horizon = is_future_name or (total_valid_rows > 0 and (future_rows / total_valid_rows) >= 0.05)
                     if is_future_horizon:
                         cinfo["is_future_horizon"] = True
-                    elif len(daily) >= 4:
-                        recent_window = daily[-15:-1]
-                        prev_counts = sorted(r[1] for r in recent_window)
-                        median_prev = prev_counts[len(prev_counts) // 2]
-                        prev_hrs = sorted(float(r[2]) for r in recent_window if r[2] is not None)
-                        median_hr = prev_hrs[len(prev_hrs) // 2] if prev_hrs else 0.0
-                        last_cnt, last_hr = daily[-1][1], float(daily[-1][2] or 0.0)
-                        low_volume = median_prev >= 5 and last_cnt < 0.30 * median_prev
-                        early_cutoff = median_hr >= 15.0 and last_hr < median_hr - 3.5 and last_cnt < 0.85 * median_prev
-                        if low_volume or early_cutoff:
-                            reason_txt = (
-                                f"only {last_cnt} rows vs median {median_prev}"
-                                if low_volume
-                                else f"stops at {last_hr:.1f}h vs median day end {median_hr:.1f}h ({last_cnt} rows vs median {median_prev})"
-                            )
+                    else:
+                        if future_rows > 0:
                             profile["detected_traps"].append({
-                                "code": "INCOMPLETE_LAST_DAY",
+                                "code": "FUTURE_DATE_OUTLIERS",
                                 "table": tbl,
                                 "column": col_name,
-                                "detail": f"{tbl}.{col_name}: last day {last_day} {reason_txt} -> likely partial day",
+                                "detail": (
+                                    f"{tbl}.{col_name} has {future_rows}/{total_valid_rows} future-dated outlier row(s) "
+                                    f"(max={daily[-1][0]} > {today_limit}) — excluded from watermark heuristic, inspect source data"
+                                ),
                             })
-                            closed_day = daily[-2][0]
-                        else:
-                            closed_day = last_day
-                        temporal_bounds.append((last_day, closed_day))
-                        tbl_closed_dates.append(closed_day)
-                    else:
-                        temporal_bounds.append((last_day, last_day))
-                        tbl_closed_dates.append(last_day)
+                        observed_daily = [r for r in daily if r[0] <= today_limit]
+                        if observed_daily:
+                            last_day = observed_daily[-1][0]
+                            if len(observed_daily) >= 4:
+                                recent_window = observed_daily[-15:-1]
+                                prev_counts = sorted(r[1] for r in recent_window)
+                                median_prev = prev_counts[len(prev_counts) // 2]
+                                prev_hrs = sorted(float(r[2]) for r in recent_window if r[2] is not None)
+                                median_hr = prev_hrs[len(prev_hrs) // 2] if prev_hrs else 0.0
+                                last_cnt, last_hr = observed_daily[-1][1], float(observed_daily[-1][2] or 0.0)
+                                low_volume = median_prev >= 5 and last_cnt < 0.30 * median_prev
+                                early_cutoff = median_hr >= 15.0 and last_hr < median_hr - 3.5 and last_cnt < 0.85 * median_prev
+                                if low_volume or early_cutoff:
+                                    reason_txt = (
+                                        f"only {last_cnt} rows vs median {median_prev}"
+                                        if low_volume
+                                        else f"stops at {last_hr:.1f}h vs median day end {median_hr:.1f}h ({last_cnt} rows vs median {median_prev})"
+                                    )
+                                    profile["detected_traps"].append({
+                                        "code": "INCOMPLETE_LAST_DAY",
+                                        "table": tbl,
+                                        "column": col_name,
+                                        "detail": f"{tbl}.{col_name}: last day {last_day} {reason_txt} -> likely partial day",
+                                    })
+                                    closed_day = observed_daily[-2][0]
+                                else:
+                                    closed_day = last_day
+                                temporal_bounds.append((last_day, closed_day))
+                                tbl_closed_dates.append(closed_day)
+                            else:
+                                temporal_bounds.append((last_day, last_day))
+                                tbl_closed_dates.append(last_day)
 
             cols_info.append(cinfo)
 
@@ -714,11 +755,24 @@ def profile_duckdb(
     return profile
 
 
-def _validate_no_io_collision(file_list: list[Path], out_db: Path, out_profile: Path) -> None:
+def _validate_no_io_collision(
+    file_list: list[Path],
+    out_db: Path,
+    out_profile: Path,
+    input_dir: Path | None = None,
+) -> None:
     out_db_res = out_db.resolve()
     out_prof_res = out_profile.resolve()
     if out_db_res == out_prof_res:
         raise ValueError(f"--out-db and --out-profile resolve to the same path: {out_db_res}")
+    if input_dir is not None:
+        in_dir_res = input_dir.resolve()
+        for label, target in (("--out-db", out_db_res), ("--out-profile", out_prof_res)):
+            if target.parent == in_dir_res:
+                raise ValueError(
+                    f"{label} ('{target}') is placed inside --input-dir ('{in_dir_res}'). "
+                    "Place --out-db and --out-profile outside --input-dir so reruns cannot re-ingest outputs."
+                )
     for fpath in file_list:
         f_res = fpath.resolve()
         if f_res == out_db_res or f_res == out_prof_res:
@@ -761,7 +815,7 @@ def main() -> int:
         return 2
 
     try:
-        _validate_no_io_collision(file_list, args.out_db, args.out_profile)
+        _validate_no_io_collision(file_list, args.out_db, args.out_profile, input_dir=args.input_dir)
     except ValueError as exc:
         print(json.dumps({"status": "ERROR", "code": "IO_PATH_COLLISION", "reason": str(exc)}, ensure_ascii=False))
         return 2

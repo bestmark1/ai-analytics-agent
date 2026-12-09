@@ -43,8 +43,8 @@ description: |
 3. Считай и выгружай через `query_ro.py --db snapshot.duckdb --profile profile.json --sql "..." --base-table <базовая_таблица> [--out-csv result.csv]`:
    - `--profile profile.json` задаёт `allowed_tables` без создания `metrics.yaml`.
    - `--base-table` (таблица, чья гранулярность совпадает с гранулярностью ответа) ловит `JOIN_FANOUT` в верхнеуровневых и CTE-запросах (сравнивая число соединённых строк с уникальными `rowid`, не давая ложных тревог на `COUNT(DISTINCT)`/`QUALIFY`); при `JOIN_FANOUT_UNVERIFIED` проверь уникальность ключа отдельным `COUNT(*)` vs `COUNT(DISTINCT key)`.
-   - Никогда не выбирай сырые PII (`email`, `phone`, `passport`, ФИО) в контекст облачной LLM — работай через агрегаты и ID (`query_ro.py` дополнительно маскирует найденные email/телефоны).
-   - `--out-csv` экспортирует все санитизированные строки проверенного read-only SQL в UTF-8 CSV (`\n`, превью до 5 строк в stdout); при `JOIN_FANOUT` с `--base-table` экспорт блокируется (`BLOCKED`, файл на диск не пишется). Если дальше нужны статистика/регрессия/ML в Python (`scipy`, `sklearn`), передавай туда проверенный CSV из `--out-csv` и сохраняй нужную гранулярность наблюдений (не схлопывай панель `(entity, year)` до `entity`, если показатели заданы по годам).
+   - Никогда не выбирай сырые PII (`email`, `phone`, `passport`, ФИО) в контекст облачной LLM — работай через агрегаты и ID (`query_ro.py` дополнительно маскирует PII-колонки и найденные email/телефоны, включая числовые телефоны и `passport`/`token`).
+   - `--out-csv` экспортирует все санитизированные строки проверенного read-only SQL в UTF-8 CSV (`\n`, превью до 5 строк в stdout); при `JOIN_FANOUT` или `JOIN_FANOUT_UNVERIFIED` с `--base-table` экспорт блокируется (`BLOCKED`, файл на диск не пишется). Если дальше нужны статистика/регрессия/ML в Python (`scipy`, `sklearn`), передавай туда проверенный CSV из `--out-csv` и сохраняй нужную гранулярность наблюдений (не схлопывай панель `(entity, year)` до `entity`, если показатели заданы по годам).
 
 ---
 
@@ -121,7 +121,7 @@ uv run /Users/bestmark1/Documents/AI_projects/ai-analytics-agent/scripts/run_ab.
   --primary-metric <col> --primary-direction higher_is_better --business-floor <floor> \
   --guardrail-col <g_col> --guardrail-direction upper_is_bad --guardrail-limit <limit>
 ```
-Скрипт жёстко блокирует `UNIT_GRAIN_VIOLATION` (заказы вместо юзеров), `NULL_IN_METRIC` (незаполненные нули после `LEFT JOIN`), `UNEXPECTED_VARIANT` и `ITT_VIOLATION` (по точным парам `(unit_id, variant)` против реестра; для `--csv` есть `--itt-registry-csv`), проверяет SRM (`p < 0,001`), учитывает направления метрик (`higher_is_better`/`lower_is_better`, `upper_is_bad`/`lower_is_bad`) и выдаёт `decision.launch = true` только при **одновременно** пройденных SRM, `itt_verified`, `business_floor` и `guardrail`.
+Скрипт жёстко блокирует `UNIT_GRAIN_VIOLATION` (заказы вместо юзеров), `NULL_IN_METRIC` (незаполненные нули после `LEFT JOIN`), `SAMPLED_DATA`, `UNEXPECTED_VARIANT` и `ITT_VIOLATION` (по точным парам `(unit_id, variant)` против реестра; если реестр нужно отфильтровать, например `WHERE NOT is_test`, используй `--itt-registry-sql`, а для `--csv` — `--itt-registry-csv`), проверяет SRM (`p < 0,001`), учитывает направления метрик (`effect = treatment - control`; для `lower_is_better` `--business-floor <= 0`, для `higher_is_better` `--business-floor >= 0`; guardrail `upper_is_bad`/`lower_is_bad`) и выдаёт `decision.launch = true` только при **одновременно** пройденных SRM, `itt_verified`, `business_floor` и `guardrail`.
 
 ## Режим 4 · ML-проверки (подключается по требованию)
 Прочитай `references/ml-guardrails.md`. Используй детерминированные проверки:

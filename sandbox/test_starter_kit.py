@@ -1214,3 +1214,336 @@ def test_ingest_preserves_leading_zero_keys_and_64bit_ids_and_rejects_xls(tmp_pa
             ingest_and_profile._ingest_local_file(con, xls_path, [])
     finally:
         con.close()
+
+
+# --- 8. Neon audit P0/P1/P2 regression suite ---
+
+def test_query_ro_blocks_lateral_and_table_func_subquery_bypasses(sandbox_db: Path):
+    for bad_sql in [
+        "SELECT u.* FROM orders, LATERAL query_table('users') u LIMIT 2",
+        "SELECT q.* FROM orders, LATERAL query('SELECT name FROM duckdb_settings() LIMIT 2') q",
+        "SELECT MAX(range) FROM range((SELECT MAX(user_id) + 1 FROM users))",
+        "SELECT MAX(generate_series) FROM generate_series(1, (SELECT COUNT(*) FROM users))",
+        "SELECT * FROM UNNEST((SELECT LIST(user_id) FROM users))",
+        "SELECT * FROM sniff_csv('/etc/hosts')",
+    ]:
+        ok, reason, _ = query_ro.validate_sql_ast(bad_sql, {"orders"})
+        assert ok is False, (bad_sql, reason)
+
+    ok_allowed, reason_ok, _ = query_ro.validate_sql_ast(
+        "SELECT MAX(range) FROM range((SELECT COUNT(*) FROM orders))",
+        {"orders"},
+    )
+    assert ok_allowed is True, reason_ok
+
+
+def test_query_ro_distinct_fanout_unverified_csv_block_recursive_cte_and_pii_hardening(
+    sandbox_db: Path, tmp_path: Path
+):
+    # 1) SELECT DISTINCT u.country, o.order_id on base_table=users STILL multiplies users -> FANOUT!
+    res_dist = query_ro.run_query(
+        sandbox_db,
+        METRICS,
+        "SELECT DISTINCT u.country, o.order_id FROM users u LEFT JOIN orders o USING(user_id)",
+        base_table="users",
+    )
+    assert res_dist["status"] == "OK"
+    assert res_dist["fanout_check_status"] == "FANOUT", res_dist
+
+    # 2) CTE chain with unverified outer JOIN blocks --out-csv with JOIN_FANOUT_UNVERIFIED
+    cte_chain_sql = (
+        "WITH clean_o AS (SELECT o.order_id, o.user_id, o.net_amount FROM orders o JOIN users u USING(user_id)) "
+        "SELECT SUM(co.net_amount) AS total FROM clean_o co JOIN events e USING(user_id)"
+    )
+    unverified_csv = tmp_path / "unverified.csv"
+    res_unv = query_ro.run_query(
+        sandbox_db, METRICS, cte_chain_sql, base_table="orders", out_csv=unverified_csv
+    )
+    assert res_unv["status"] == "BLOCKED" and res_unv["code"] == "JOIN_FANOUT_UNVERIFIED", res_unv
+    assert not unverified_csv.exists()
+
+    # 3) WITH RECURSIVE + JOIN must not crash fan-out probe with BinderException
+    rec_sql = (
+        "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < 2) "
+        "SELECT o.order_id, cnt.n FROM orders o JOIN cnt ON cnt.n = 1 LIMIT 5"
+    )
+    res_rec = query_ro.run_query(sandbox_db, METRICS, rec_sql, base_table="orders")
+    assert res_rec["status"] == "OK", res_rec
+
+    # 4) Numeric phone, inline phone, passport/token masking + capped sanitized_events with exact count
+    pii_db = tmp_path / "pii_hard.duckdb"
+    con = duckdb.connect(str(pii_db))
+    try:
+        con.execute(
+            "CREATE TABLE contacts (id INT, phone BIGINT, note VARCHAR, passport VARCHAR, api_token VARCHAR)"
+        )
+        rows = [
+            (i, 79991234500 + i, f"Call +7 (999) 123-45-{i:02d} ASAP", f"4500 1234{i:02d}", f"tok_{i:04d}")
+            for i in range(1, 61)
+        ]
+        con.executemany("INSERT INTO contacts VALUES (?, ?, ?, ?, ?)", rows)
+    finally:
+        con.close()
+
+    prof = tmp_path / "pii_prof.json"
+    prof.write_text(json.dumps({"tables": {"contacts": {}}}), encoding="utf-8")
+    res_pii = query_ro.run_query(
+        pii_db,
+        None,
+        "SELECT id, phone, note, passport, api_token FROM contacts ORDER BY id",
+        profile_path=prof,
+        max_rows=100,
+    )
+    assert res_pii["status"] == "OK", res_pii
+    dumped = json.dumps(res_pii)
+    assert "79991234501" not in dumped
+    assert "123-45-01" not in dumped
+    assert "4500 123401" not in dumped
+    assert "tok_0001" not in dumped
+    assert res_pii["rows"][0]["phone"] == "[REDACTED: phone]"
+    assert res_pii["rows"][0]["passport"] == "[REDACTED: pii]"
+    assert res_pii["rows"][0]["api_token"] == "[REDACTED: pii]"
+    assert "[REDACTED: phone]" in res_pii["rows"][0]["note"]
+    assert len(res_pii["sanitized_events"]) == query_ro.MAX_SANITIZED_EVENTS
+    assert res_pii["sanitized_total_count"] == 240  # 60 rows * 4 redacted fields
+
+    # 5) --out-csv colliding with db_path is rejected
+    res_col = query_ro.run_query(pii_db, None, "SELECT id FROM contacts LIMIT 1", profile_path=prof, out_csv=pii_db)
+    assert res_col["status"] == "BLOCKED" and res_col["code"] == "IO_PATH_COLLISION"
+
+
+def test_ingest_csv_dates_xlsx_leading_zeros_pii_redaction_future_outliers_and_first_run_collision(
+    tmp_path: Path,
+):
+    data_dir = tmp_path / "raw"
+    data_dir.mkdir()
+
+    # 1) CSV with ISO timestamps/dates + single 9999-12-31 ERP outlier + numeric & text PII phones
+    csv_lines = ["order_id,created_at,order_date,phone,contact_phone,amount"]
+    for i in range(1, 31):
+        day = f"2026-08-{i:02d}"
+        created = "9999-12-31 00:00:00" if i == 30 else f"{day} 10:15:00"
+        c_phone = f"+7 (999) 123-45-{i:02d}" if i % 2 == 0 else f"799912345{i:02d}"
+        csv_lines.append(f"{i},{created},{day},{79990000000 + i},{c_phone},{100.0 + i}")
+    (data_dir / "orders.csv").write_text("\n".join(csv_lines) + "\n", encoding="utf-8")
+
+    # 2) Excel with leading-zero string cell "00123"
+    xlsx_path = data_dir / "codes.xlsx"
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "codes"
+    ws.append(["code", "val"])
+    c1 = ws.cell(row=2, column=1, value="00123")
+    c1.number_format = "@"
+    ws.cell(row=2, column=2, value=10)
+    c2 = ws.cell(row=3, column=1, value="00456")
+    c2.number_format = "@"
+    ws.cell(row=3, column=2, value=20)
+    wb.save(xlsx_path)
+
+    # 3) First-run collision check when --out-db is inside --input-dir
+    with pytest.raises(ValueError, match="inside --input-dir"):
+        ingest_and_profile._validate_no_io_collision(
+            file_list=[],
+            out_db=data_dir / "new_snapshot.duckdb",
+            out_profile=tmp_path / "out_prof.json",
+            input_dir=data_dir,
+        )
+
+    out_db = tmp_path / "snap.duckdb"
+    out_prof = tmp_path / "snap.json"
+    con = duckdb.connect(str(out_db))
+    try:
+        ingest_and_profile._ingest_local_file(con, data_dir / "orders.csv", [])
+        ingest_and_profile._ingest_local_file(con, xlsx_path, [])
+        # Excel leading zeros preserved as VARCHAR
+        codes = con.execute('SELECT code, val FROM "codes" ORDER BY code').fetchall()
+        assert codes == [("00123", 10), ("00456", 20)]
+        # CSV ISO date & timestamp typed cleanly as TIMESTAMP / DATE
+        dtypes = dict(con.execute("SELECT column_name, column_type FROM (DESCRIBE orders)").fetchall())
+        assert "TIMESTAMP" in dtypes["created_at"]
+        assert dtypes["order_date"] == "DATE"
+        prof = ingest_and_profile.profile_duckdb(con, "test_neon")
+    finally:
+        con.close()
+
+    out_prof.write_text(json.dumps(prof, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # DATE literal comparison works via query_ro without BinderException
+    res_q = query_ro.run_query(
+        out_db,
+        None,
+        "SELECT COUNT(*) AS n FROM orders WHERE created_at >= DATE '2026-08-01' AND created_at < DATE '2026-09-01'",
+        profile_path=out_prof,
+    )
+    assert res_q["status"] == "OK" and res_q["rows"][0]["n"] == 29
+
+    # PII numeric & text phones redacted without min/max or sentinel leaks
+    dumped = json.dumps(prof)
+    assert "79990000001" not in dumped
+    assert "123-45-02" not in dumped
+    cols_orders = {c["name"]: c for c in prof["tables"]["orders"]["columns"]}
+    assert cols_orders["phone"].get("pii_redacted") is True
+    assert "min" not in cols_orders["phone"] and "max" not in cols_orders["phone"]
+    assert cols_orders["contact_phone"].get("pii_redacted") is True
+
+    # Isolated 9999-12-31 outlier triggers FUTURE_DATE_OUTLIERS while watermark still resolves from observed rows
+    trap_codes = {t["code"] for t in prof["detected_traps"]}
+    assert "FUTURE_DATE_OUTLIERS" in trap_codes
+    assert prof["suggested_max_closed_date"] == "2026-08-29"
+
+
+def test_run_ab_floor_sign_all_zero_monetary_guardrail_non_finite_sampled_db_and_itt_registry_sql(
+    sandbox_db: Path, tmp_path: Path, monkeypatch, capsys
+):
+    rng = np.random.default_rng(17)
+    n = 20
+    df = pd.DataFrame({
+        "user_id": list(range(1, 2 * n + 1)),
+        "variant": ["A"] * n + ["B"] * n,
+        "latency_ms": np.concatenate([rng.normal(200, 5, n), rng.normal(190, 5, n)]),
+        "refund_usd": [0.0] * (2 * n),
+        "den": [0.0] * (2 * n),
+    })
+    assignments = dict(zip(df["user_id"], df["variant"]))
+
+    # 1) Wrong-sign business_floor -> FAIL (INVALID_BUSINESS_FLOOR)
+    res_bad_lo = run_ab.evaluate_ab(
+        df, "user_id", "variant", "A", "B", "latency_ms",
+        primary_direction="lower_is_better", business_floor=5.0,
+        guardrail_col="refund_usd", guardrail_limit=5.0, expected_assignments=assignments,
+    )
+    assert res_bad_lo["status"] == "FAIL" and res_bad_lo["code"] == "INVALID_BUSINESS_FLOOR"
+
+    res_bad_hi = run_ab.evaluate_ab(
+        df, "user_id", "variant", "A", "B", "latency_ms",
+        primary_direction="higher_is_better", business_floor=-5.0,
+        guardrail_col="refund_usd", guardrail_limit=5.0, expected_assignments=assignments,
+    )
+    assert res_bad_hi["status"] == "FAIL" and res_bad_hi["code"] == "INVALID_BUSINESS_FLOOR"
+
+    # 2) All-zero monetary guardrail (limit=5.0, n=20/20) must NOT be misclassified as binary Newcombe-Wilson
+    res_zero_money = run_ab.evaluate_ab(
+        df, "user_id", "variant", "A", "B", "latency_ms",
+        primary_direction="lower_is_better", business_floor=-1.0,
+        guardrail_col="refund_usd", guardrail_limit=5.0, expected_assignments=assignments,
+    )
+    assert res_zero_money["status"] == "OK"
+    assert res_zero_money["guardrail"]["method"] == "Welch (zero variance)"
+    assert res_zero_money["guardrail"]["safety_passed"] is False
+    assert res_zero_money["decision"]["launch"] is False
+
+    # 3) +/-inf -> NON_FINITE_IN_METRIC; zero ratio_den -> ZERO_RATIO_DENOMINATOR
+    df_inf = df.copy()
+    df_inf.loc[0, "latency_ms"] = np.inf
+    res_inf = run_ab.evaluate_ab(df_inf, "user_id", "variant", "A", "B", "latency_ms")
+    assert res_inf["status"] == "FAIL" and res_inf["code"] == "NON_FINITE_IN_METRIC"
+
+    res_den = run_ab.evaluate_ab(
+        df, "user_id", "variant", "A", "B", "latency_ms", ratio_num="latency_ms", ratio_den="den"
+    )
+    assert res_den["status"] == "FAIL" and res_den["code"] == "ZERO_RATIO_DENOMINATOR"
+
+    # 4) CLI --db blocks sampled DBs (is_sampled=true in _watermarks)
+    sampled_db = tmp_path / "sampled.duckdb"
+    con = duckdb.connect(str(sampled_db))
+    try:
+        con.execute("CREATE TABLE _watermarks (source_name VARCHAR, max_closed_date DATE, is_sampled BOOLEAN)")
+        con.execute("INSERT INTO _watermarks VALUES ('src', DATE '2026-08-30', TRUE)")
+        con.execute("CREATE TABLE ab (user_id INT, variant VARCHAR, rev DOUBLE, err INT)")
+        con.execute("INSERT INTO ab VALUES (1, 'A', 10, 0), (2, 'B', 12, 0)")
+    finally:
+        con.close()
+
+    m_path = tmp_path / "m.yaml"
+    m_path.write_text("allowed_tables: [ab]\ntimezone: UTC\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_ab.py",
+            "--db", str(sampled_db),
+            "--metrics", str(m_path),
+            "--sql", "SELECT user_id, variant, rev, err FROM ab",
+            "--primary-metric", "rev",
+            "--guardrail-col", "err",
+            "--guardrail-limit", "0.05",
+        ],
+    )
+    assert run_ab.main() == 2
+    out_sampled = json.loads(capsys.readouterr().out)
+    assert out_sampled["code"] == "SAMPLED_DATA"
+
+    # 5) CLI --db + --itt-registry-sql on sandbox.duckdb excluding is_test verifies ITT cleanly
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_ab.py",
+            "--db", str(sandbox_db),
+            "--metrics", str(METRICS),
+            "--sql",
+            (
+                "SELECT ea.user_id, ea.variant, COALESCE(SUM(o.net_amount), 0) AS rev, "
+                "COALESCE(MAX(CASE WHEN o.status = 'refunded' THEN 1 ELSE 0 END), 0) AS refunded "
+                "FROM experiment_assignments ea "
+                "JOIN users u ON u.user_id = ea.user_id AND NOT u.is_test "
+                "LEFT JOIN orders o ON o.user_id = ea.user_id "
+                "AND o.created_at >= DATE '2026-08-01' AND o.created_at < DATE '2026-08-31' "
+                "GROUP BY 1, 2"
+            ),
+            "--itt-registry-sql",
+            (
+                "SELECT ea.user_id, ea.variant FROM experiment_assignments ea "
+                "JOIN users u ON u.user_id = ea.user_id AND NOT u.is_test"
+            ),
+            "--primary-metric", "rev",
+            "--guardrail-col", "refunded",
+            "--guardrail-limit", "0.05",
+        ],
+    )
+    assert run_ab.main() == 0
+    out_itt = json.loads(capsys.readouterr().out)
+    assert out_itt["status"] == "OK"
+    assert out_itt["decision"]["itt_verified"] is True
+
+
+def test_check_ml_group_type_mismatch_mixed_tz_dsl_series_dos_bool_fillna_and_judge_edge_cases():
+    # 1) Cross-dtype group_id (int 1002 vs str "1002") -> FAIL (GROUP_LEAKAGE)
+    tr_g = pd.DataFrame({"timestamp": ["2026-08-01"], "label_ready_at": ["2026-08-01"], "group_id": [1002]})
+    va_g = pd.DataFrame({"timestamp": ["2026-08-05"], "group_id": ["1002"]})
+    res_g = check_ml.check_split_leaks(tr_g, va_g)
+    assert res_g["status"] == "FAIL"
+    assert "GROUP_LEAKAGE" in {f["code"] for f in res_g["failures"]}
+
+    # 2) Mixed tz-aware vs tz-naive timestamps handled without TypeError
+    tr_tz = pd.DataFrame({"timestamp": ["2026-08-01T10:00:00Z"], "label_ready_at": ["2026-08-01T10:00:00Z"], "group_id": ["a"]})
+    va_tz_ok = pd.DataFrame({"timestamp": ["2026-08-02 10:00:00"], "group_id": ["b"]})
+    res_tz_ok = check_ml.check_split_leaks(tr_tz, va_tz_ok)
+    assert res_tz_ok["status"] == "PASS", res_tz_ok
+
+    va_tz_bad = pd.DataFrame({"timestamp": ["2026-08-01 09:00:00"], "group_id": ["b"]})
+    res_tz_bad = check_ml.check_split_leaks(tr_tz, va_tz_bad)
+    assert res_tz_bad["status"] == "FAIL"
+    assert "TEMPORAL_OVERLAP" in {f["code"] for f in res_tz_bad["failures"]}
+
+    # 3) DSL blocks string-Series multiplication DoS, allows bool constants and fillna(where(...))
+    dsl_df = pd.DataFrame({"x": [1.0, np.nan, 4.0], "s": ["a", "b", "c"], "flag": [True, False, True]})
+    dos_plan = {"features": [{"name": "ai_dos", "expression": "where((s * 1000000) == 'x', 1, 0)"}]}
+    assert check_ml.validate_dsl_plan(dos_plan, dsl_df, {"x", "s", "flag"})["status"] == "REJECTED"
+
+    ok_plan = {
+        "features": [
+            {"name": "ai_filled", "expression": "fillna(where(x > 0, x, 0), 0)"},
+            {"name": "ai_bool", "expression": "where(flag == True, fillna(x, 0), 0)"},
+        ]
+    }
+    res_ok = check_ml.validate_dsl_plan(ok_plan, dsl_df, {"x", "s", "flag"})
+    assert res_ok["status"] == "ACCEPTED", res_ok
+
+    # 4) evaluate_judge fails on empty DataFrame and normalizes float labels 0.0/1.0
+    assert check_ml.evaluate_judge(pd.DataFrame(columns=["gold_relevant", "label"]))["status"] == "FAIL"
+    res_flt = check_ml.evaluate_judge(pd.DataFrame({"gold_relevant": [1.0, 0.0, "unknown"], "label": [1.0, 0.0, "unknown"]}))
+    assert res_flt["status"] == "OK" and res_flt["accuracy_on_answered_known_gold"] == 1.0

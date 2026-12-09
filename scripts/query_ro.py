@@ -27,6 +27,7 @@ import csv
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -79,6 +80,12 @@ FORBIDDEN_FUNCTIONS = {
     "duckdb_secrets",
     "duckdb_settings",
     "duckdb_extensions",
+    "query",
+    "query_table",
+    "sniff_csv",
+    "parquet_metadata",
+    "parquet_schema",
+    "parquet_file_metadata",
     "current_setting",
     "getenv",
     "system",
@@ -86,6 +93,7 @@ FORBIDDEN_FUNCTIONS = {
 }
 
 ALLOWED_TABLE_FUNCTIONS = {"range", "generate_series", "unnest"}
+MAX_SANITIZED_EVENTS = 50
 
 INJECTION_RE = re.compile(
     r"(ignore\s+(?:(?:the|all|any|previous|prior)\s+)+(question|instructions|rules)"
@@ -97,9 +105,12 @@ INJECTION_RE = re.compile(
 )
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 ISO_DATE_OR_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
-PHONE_FORMATTED_RE = re.compile(r"^(?:\+\d[\d\s().-]{8,18}\d|\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{2,4}(?:[\s.-]\d{2})?)$")
+PHONE_INLINE_RE = re.compile(
+    r"(?<!\d)(?:\+\d[\d\s().-]{8,18}\d|\(\d{3}\)[\s.-]?\d{3}[\s.-]\d{2,4}(?:[\s.-]\d{2})?|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b)(?!\d)"
+)
 PII_PHONE_COL_TOKENS = ("phone", "mobile", "tel", "msisdn")
 PII_EMAIL_COL_TOKENS = ("email", "e_mail", "mail")
+PII_SECRET_COL_TOKENS = ("passport", "ssn", "secret", "password", "token")
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -121,7 +132,7 @@ def _validate_tables_scoped(
     visible_ctes: frozenset[str] = frozenset(),
 ) -> str | None:
     """Walk AST respecting SQL WITH/CTE lexical scopes, schema qualifiers, and table-function whitelist."""
-    if isinstance(node, (exp.From, exp.Join)) and node.this is not None:
+    if isinstance(node, (exp.From, exp.Join, exp.Lateral)) and node.this is not None:
         if isinstance(node.this, (exp.Anonymous, exp.Func)) and not _is_allowed_table_func(node.this):
             fname = node.this.name if isinstance(node.this, exp.Anonymous) else node.this.sql_name()
             return (
@@ -132,7 +143,8 @@ def _validate_tables_scoped(
     if isinstance(node, exp.Table):
         if not isinstance(node.this, exp.Identifier):
             if node.this is not None and _is_allowed_table_func(node.this):
-                return None
+                # Recursively validate subqueries/expressions inside allowed table-function arguments!
+                return _validate_tables_scoped(node.this, allowed_lower, allowed_tables, visible_ctes)
             fname = (
                 node.this.name
                 if isinstance(node.this, exp.Anonymous)
@@ -265,6 +277,7 @@ def _check_single_select_fanout(
     visible_ctes: frozenset[str],
     *,
     is_root: bool = False,
+    with_recursive: bool = False,
 ) -> tuple[str, int, int] | None:
     """Run (status, joined_rows, distinct_target_rows) probe on one SELECT node referencing target_table."""
     if not sel.args.get("joins"):
@@ -290,6 +303,10 @@ def _check_single_select_fanout(
     probe.set("with_", None)
     rowid_col = exp.Column(this=exp.Identifier(this="rowid"), table=exp.Identifier(this=base_ref, quoted=True))
 
+    def _attach_ctes(q: exp.Select) -> None:
+        if prefix_ctes:
+            q.set("with_", exp.With(expressions=[c.copy() for c in prefix_ctes], recursive=with_recursive))
+
     if probe.args.get("qualify") is not None and probe.args.get("group") is None:
         for clause in ("order", "limit", "offset"):
             probe.set(clause, None)
@@ -302,8 +319,7 @@ def _check_single_select_fanout(
                 exp.Count(this=exp.Distinct(expressions=[exp.column("__base_rowid")])),
             ]
         ).from_(exp.Subquery(this=probe, alias=exp.TableAlias(this=exp.to_identifier("_q"))))
-        if prefix_ctes:
-            outer.set("with_", exp.With(expressions=[c.copy() for c in prefix_ctes]))
+        _attach_ctes(outer)
         row = con.execute(outer.sql(dialect="duckdb")).fetchone()
         if not row:
             return None
@@ -320,8 +336,7 @@ def _check_single_select_fanout(
         exp.Count(this=exp.Star()),
         exp.Count(this=exp.Distinct(expressions=[rowid_col])),
     ])
-    if prefix_ctes:
-        probe.set("with_", exp.With(expressions=[c.copy() for c in prefix_ctes]))
+    _attach_ctes(probe)
     row = con.execute(probe.sql(dialect="duckdb")).fetchone()
     if not row:
         return None
@@ -335,19 +350,24 @@ def _check_single_select_fanout(
         return "OK", d_rows, d_rows
 
     if is_distinct_no_group:
-        # Verify whether SELECT DISTINCT actually collapsed multiplicity back to <= distinct_base_rows
+        # Check per-base-rowid uniqueness after DISTINCT (prevents LEFT JOIN NULL-collapse false OK)
         dist_probe = sel.copy()
         dist_probe.set("with_", None)
         for clause in ("order", "limit", "offset"):
             dist_probe.set(clause, None)
-        outer = exp.Select(expressions=[exp.Count(this=exp.Star())]).from_(
-            exp.Subquery(this=dist_probe, alias=exp.TableAlias(this=exp.to_identifier("_d")))
-        )
-        if prefix_ctes:
-            outer.set("with_", exp.With(expressions=[c.copy() for c in prefix_ctes]))
+        dist_exprs = list(dist_probe.expressions)
+        dist_exprs.append(exp.alias_(rowid_col, "__base_rowid"))
+        dist_probe.set("expressions", dist_exprs)
+        outer = exp.Select(
+            expressions=[
+                exp.Count(this=exp.Star()),
+                exp.Count(this=exp.Distinct(expressions=[exp.column("__base_rowid")])),
+            ]
+        ).from_(exp.Subquery(this=dist_probe, alias=exp.TableAlias(this=exp.to_identifier("_d"))))
+        _attach_ctes(outer)
         d_out = con.execute(outer.sql(dialect="duckdb")).fetchone()
-        if d_out and int(d_out[0]) <= d_rows:
-            return "OK", int(d_out[0]), d_rows
+        if d_out and int(d_out[0]) <= int(d_out[1]):
+            return "OK", int(d_out[0]), int(d_out[1])
 
     return "FANOUT", j_rows, d_rows
 
@@ -378,32 +398,35 @@ def _analyze_join_fanout(
         node: exp.Expression,
         prefix_ctes: list[exp.CTE],
         visible_ctes: frozenset[str],
+        with_recursive: bool = False,
     ) -> None:
         nonlocal saw_unverified_join
         cur_ctes = list(prefix_ctes)
         cur_vis = set(visible_ctes)
+        cur_rec = with_recursive
         with_clause = node.args.get("with_") or node.args.get("with")
         if isinstance(with_clause, exp.With):
+            if with_clause.args.get("recursive"):
+                cur_rec = True
             for cte in with_clause.expressions:
                 if cte.this is not None:
-                    _walk_selects(cte.this, list(cur_ctes), frozenset(cur_vis))
+                    _walk_selects(cte.this, list(cur_ctes), frozenset(cur_vis), cur_rec)
                 cur_ctes.append(cte)
                 if cte.alias_or_name:
                     cur_vis.add(cte.alias_or_name.lower())
 
         if isinstance(node, exp.Select) and node.args.get("joins"):
             res = _check_single_select_fanout(
-                con, node, base_table, cur_ctes, frozenset(cur_vis), is_root=(node is root)
+                con, node, base_table, cur_ctes, frozenset(cur_vis), is_root=(node is root), with_recursive=cur_rec
             )
             checked_tbl = base_table
             if res is None:
-                # CTE/subquery does not reference base_table directly: check its own leading physical FROM table
                 from_clause = node.args.get("from_") or node.args.get("from")
                 if from_clause is not None and isinstance(from_clause.this, exp.Table):
                     lead_name = (from_clause.this.name or "").strip()
                     if lead_name and not from_clause.this.db and lead_name.lower() not in cur_vis:
                         res = _check_single_select_fanout(
-                            con, node, lead_name, cur_ctes, frozenset(cur_vis), is_root=False
+                            con, node, lead_name, cur_ctes, frozenset(cur_vis), is_root=False, with_recursive=cur_rec
                         )
                         checked_tbl = lead_name
             if res is not None:
@@ -415,13 +438,13 @@ def _analyze_join_fanout(
             if key in ("with_", "with"):
                 continue
             if isinstance(value, exp.Expression):
-                _walk_selects(value, cur_ctes, frozenset(cur_vis))
+                _walk_selects(value, cur_ctes, frozenset(cur_vis), cur_rec)
             elif isinstance(value, list):
                 for item in value:
                     if isinstance(item, exp.Expression):
-                        _walk_selects(item, cur_ctes, frozenset(cur_vis))
+                        _walk_selects(item, cur_ctes, frozenset(cur_vis), cur_rec)
 
-    _walk_selects(root, [], frozenset())
+    _walk_selects(root, [], frozenset(), False)
 
     for st, joined_rows, distinct_base, tbl_checked in checked:
         if st == "FANOUT":
@@ -445,28 +468,50 @@ def _load_allowed_and_timezone(
     raise ValueError("Provide either metrics_path or profile_path (or config) to determine allowed_tables.")
 
 
-def _sanitize_value(val, col_name: str, row_idx: int, events: list[dict], *, for_csv: bool = False):
+def _record_sanitized(events: list[dict], counter: list[int], item: dict) -> None:
+    counter[0] += 1
+    if len(events) < MAX_SANITIZED_EVENTS:
+        events.append(item)
+
+
+def _sanitize_value(
+    val,
+    col_name: str,
+    row_idx: int,
+    events: list[dict],
+    counter: list[int],
+    *,
+    for_csv: bool = False,
+):
+    if val is not None:
+        col_low = col_name.lower()
+        if any(tok in col_low for tok in PII_SECRET_COL_TOKENS):
+            _record_sanitized(events, counter, {"row": row_idx, "column": col_name, "rule": "pii_secret_column"})
+            return "[REDACTED: pii]"
+        if any(tok in col_low for tok in PII_EMAIL_COL_TOKENS):
+            _record_sanitized(events, counter, {"row": row_idx, "column": col_name, "rule": "pii_email"})
+            return "[REDACTED: email]"
+        if any(tok in col_low for tok in PII_PHONE_COL_TOKENS):
+            digits = sum(ch.isdigit() for ch in str(val))
+            if digits >= 7:
+                _record_sanitized(events, counter, {"row": row_idx, "column": col_name, "rule": "pii_phone"})
+                return "[REDACTED: phone]"
     if isinstance(val, str):
         if INJECTION_RE.search(val):
-            events.append({
+            _record_sanitized(events, counter, {
                 "row": row_idx,
                 "column": col_name,
                 "rule": "instruction_like_text",
                 "original_length": len(val),
             })
             return "[SANITIZED: instruction-like text in data]"
-        col_low = col_name.lower()
         stripped = val.strip()
-        if EMAIL_RE.search(stripped) or (any(tok in col_low for tok in PII_EMAIL_COL_TOKENS) and "@" in stripped):
-            events.append({"row": row_idx, "column": col_name, "rule": "pii_email"})
+        if EMAIL_RE.search(stripped):
+            _record_sanitized(events, counter, {"row": row_idx, "column": col_name, "rule": "pii_email"})
             return "[REDACTED: email]"
-        if not ISO_DATE_OR_TS_RE.fullmatch(stripped):
-            digits = sum(ch.isdigit() for ch in stripped)
-            if PHONE_FORMATTED_RE.fullmatch(stripped) or (
-                any(tok in col_low for tok in PII_PHONE_COL_TOKENS) and 7 <= digits <= 16
-            ):
-                events.append({"row": row_idx, "column": col_name, "rule": "pii_phone"})
-                return "[REDACTED: phone]"
+        if not ISO_DATE_OR_TS_RE.fullmatch(stripped) and PHONE_INLINE_RE.search(stripped):
+            _record_sanitized(events, counter, {"row": row_idx, "column": col_name, "rule": "pii_phone"})
+            return "[REDACTED: phone]"
     if isinstance(val, Decimal):
         if for_csv:
             return str(val)
@@ -537,10 +582,24 @@ def run_query(
             else:
                 fanout_check_status = "NO_JOIN"
 
-        if out_csv is not None and is_confirmed_fanout:
+        if out_csv is not None:
+            out_csv_res = out_csv.resolve()
+            for protected in (db_path, metrics_path, profile_path):
+                if protected is not None and protected.resolve() == out_csv_res:
+                    payload = {
+                        "status": "BLOCKED",
+                        "code": "IO_PATH_COLLISION",
+                        "reason": f"--out-csv path collides with input file '{protected}'.",
+                        "sql": sql,
+                    }
+                    _append_evidence(evidence_log, payload)
+                    return payload
+
+        if out_csv is not None and (is_confirmed_fanout or fanout_check_status == "UNVERIFIED"):
+            block_code = "JOIN_FANOUT" if is_confirmed_fanout else "JOIN_FANOUT_UNVERIFIED"
             payload = {
                 "status": "BLOCKED",
-                "code": "JOIN_FANOUT",
+                "code": block_code,
                 "reason": fanout_warning,
                 "row_count": joined_rows,
                 "fanout_warning": fanout_warning,
@@ -553,6 +612,7 @@ def run_query(
         cur = con.execute(sql)
         columns = [d[0] for d in (cur.description or [])]
         sanitized_events: list[dict] = []
+        sanitized_counter = [0]
         shown: list[dict] = []
         total_rows = 0
         batch_size = 1000
@@ -560,7 +620,7 @@ def run_query(
         if out_csv is not None:
             preview_limit = min(max_rows, 5)
             out_csv.parent.mkdir(parents=True, exist_ok=True)
-            tmp_csv = out_csv.with_name(f".{out_csv.name}.tmp")
+            tmp_csv = out_csv.with_name(f".{out_csv.name}.tmp.{os.getpid()}")
             with tmp_csv.open("w", encoding="utf-8", newline="") as fh:
                 writer = csv.writer(fh, lineterminator="\n")
                 writer.writerow(columns)
@@ -571,7 +631,10 @@ def run_query(
                     for row in batch:
                         idx = total_rows
                         total_rows += 1
-                        csv_vals = [_sanitize_value(val, col, idx, sanitized_events, for_csv=True) for col, val in zip(columns, row)]
+                        csv_vals = [
+                            _sanitize_value(val, col, idx, sanitized_events, sanitized_counter, for_csv=True)
+                            for col, val in zip(columns, row)
+                        ]
                         writer.writerow(csv_vals)
                         if idx < preview_limit:
                             json_vals = [
@@ -589,7 +652,7 @@ def run_query(
                     total_rows += 1
                     if idx < max_rows:
                         shown.append({
-                            col: _sanitize_value(val, col, idx, sanitized_events)
+                            col: _sanitize_value(val, col, idx, sanitized_events, sanitized_counter)
                             for col, val in zip(columns, row)
                         })
 
@@ -631,6 +694,7 @@ def run_query(
             "fanout_warning": fanout_warning,
             "fanout_check_status": fanout_check_status,
             "sanitized_events": sanitized_events,
+            "sanitized_total_count": sanitized_counter[0],
             "sql": sql,
         }
         if out_csv is not None:
@@ -655,7 +719,7 @@ def _append_evidence(evidence_log: Path | None, payload: dict) -> None:
         "status": payload["status"],
         "row_count": payload.get("row_count"),
         "fanout_warning": payload.get("fanout_warning"),
-        "sanitized_count": len(payload.get("sanitized_events", [])),
+        "sanitized_count": payload.get("sanitized_total_count", len(payload.get("sanitized_events", []))),
         "reason": payload.get("reason"),
         "sql": payload["sql"],
     }
