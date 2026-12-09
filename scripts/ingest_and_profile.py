@@ -2,6 +2,7 @@
 # requires-python = ">=3.13"
 # dependencies = [
 #   "duckdb>=1.2",
+#   "numpy>=2.0",
 #   "openpyxl>=3.1",
 #   "pandas>=2.2",
 #   "pyyaml>=6.0",
@@ -14,7 +15,7 @@
 """Universal read-only data ingestor and profiler for AI Analytics Agent onboarding.
 
 Supports out of the box:
-  - Local files: CSV, TSV, Excel (.xlsx/.xls), JSON/JSONL, Parquet, SQLite (.db/.sqlite/.sqlite3), DuckDB (.duckdb)
+  - Local files: CSV, TSV, Excel (.xlsx), JSON/JSONL, Parquet, SQLite (.db/.sqlite/.sqlite3), DuckDB (.duckdb)
   - Remote server DBs via local .env file (ANALYTICS_DB_URL — NEVER pass passwords on CLI or in chat):
       PostgreSQL (postgresql://...), MySQL (mysql://...), ClickHouse (clickhouse://... / clickhouses://...), SQLite
 
@@ -36,6 +37,7 @@ import sqlite3
 import sys
 from urllib.parse import urlparse
 import duckdb
+import numpy as np
 import pandas as pd
 
 SAFE_TABLE_RE = re.compile(r"[^A-Za-z0-9_]+")
@@ -50,9 +52,44 @@ INJECTION_RE = re.compile(
     re.IGNORECASE,
 )
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-PHONE_RE = re.compile(r"^\+?[\d\s().-]{10,20}$")
+ISO_DATE_OR_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
+PHONE_RE = re.compile(r"^(?:\+\d[\d\s().-]{8,18}\d|\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{2,4}(?:[\s.-]\d{2})?)$")
+LEADING_ZERO_RE = re.compile(r"^[+-]?0\d+$")
+INT_STR_RE = re.compile(r"^[+-]?\d+$")
+FLOAT_STR_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+INT64_MIN, INT64_MAX = -(1 << 63), (1 << 63) - 1
 PII_COL_TOKENS = ("email", "e_mail", "mail", "phone", "mobile", "tel", "passport", "ssn", "secret", "password", "token")
 FUTURE_HORIZON_TOKENS = ("expir", "valid_to", "valid_until", "contract_end", "due_date", "maturity", "deadline")
+
+
+def _infer_safe_csv_dtypes(df: pd.DataFrame) -> pd.DataFrame:
+    """Convert raw string CSV columns while preserving leading-zero keys and exact 64-bit integer IDs."""
+    out = df.copy()
+    for col in out.columns:
+        s = out[col]
+        non_null = s.dropna()
+        if len(non_null) == 0:
+            continue
+        if non_null.str.match(LEADING_ZERO_RE).any():
+            continue
+        low = non_null.str.lower()
+        if low.isin({"true", "false"}).all():
+            out[col] = s.str.lower().map({"true": True, "false": False}).astype("boolean")
+            continue
+        if non_null.str.fullmatch(INT_STR_RE).all():
+            parsed = [int(v) for v in non_null.tolist()]
+            if min(parsed) >= INT64_MIN and max(parsed) <= INT64_MAX:
+                if s.isna().any():
+                    out[col] = pd.array([int(v) if pd.notna(v) else pd.NA for v in s.tolist()], dtype="Int64")
+                else:
+                    out[col] = np.array(parsed, dtype=np.int64)
+            continue
+        if non_null.str.fullmatch(FLOAT_STR_RE).all():
+            num = pd.to_numeric(s, errors="coerce")
+            finite_mask = num.dropna().to_numpy(dtype=float)
+            if len(finite_mask) == len(non_null) and np.isfinite(finite_mask).all():
+                out[col] = num
+    return out
 
 
 def _quote_ident(name: str) -> str:
@@ -80,7 +117,12 @@ def _sanitize_enum_values(col_name: str, vals: list[str], tbl: str, traps: list[
     if any(tok in col_low for tok in PII_COL_TOKENS):
         return None, True
     str_vals = [str(v) for v in vals]
-    pii_hits = sum(1 for v in str_vals if EMAIL_RE.fullmatch(v.strip()) or PHONE_RE.fullmatch(v.strip()))
+    pii_hits = sum(
+        1
+        for v in str_vals
+        if EMAIL_RE.fullmatch(v.strip())
+        or (not ISO_DATE_OR_TS_RE.fullmatch(v.strip()) and PHONE_RE.fullmatch(v.strip()))
+    )
     if str_vals and (pii_hits / len(str_vals)) >= 0.5:
         return None, True
     cleaned: list[str] = []
@@ -136,10 +178,11 @@ def _ingest_local_file(
     if suffix in {".csv", ".tsv"}:
         actual_sep = sep if sep is not None else ("\t" if suffix == ".tsv" else ",")
         try:
-            df = pd.read_csv(
+            raw_df = pd.read_csv(
                 file_path,
                 sep=actual_sep,
                 encoding=encoding,
+                dtype=str,
                 low_memory=False,
                 keep_default_na=False,
                 na_values=SAFE_NA_VALUES,
@@ -149,6 +192,7 @@ def _ingest_local_file(
                 f"CSV '{file_path.name}' could not be decoded with encoding '{encoding}'. "
                 "Re-run with explicit --encoding (for example cp1251, gbk, or latin1)."
             ) from exc
+        df = _infer_safe_csv_dtypes(raw_df)
         _register_table_source(table_sources, stem, file_path.name)
         _write_df(con, stem, df)
         imported.append(stem)
@@ -158,13 +202,13 @@ def _ingest_local_file(
         imported.append(stem)
     elif suffix in {".json", ".jsonl", ".ndjson"}:
         try:
-            df = pd.read_json(file_path, lines=suffix in {".jsonl", ".ndjson"})
+            df = pd.read_json(file_path, lines=suffix in {".jsonl", ".ndjson"}, dtype=False)
         except ValueError:
-            df = pd.read_json(file_path, lines=True)
+            df = pd.read_json(file_path, lines=True, dtype=False)
         _register_table_source(table_sources, stem, file_path.name)
         _write_df(con, stem, df)
         imported.append(stem)
-    elif suffix in {".xlsx", ".xls"}:
+    elif suffix == ".xlsx":
         sheets = pd.read_excel(
             file_path,
             sheet_name=None,
@@ -176,6 +220,11 @@ def _ingest_local_file(
             _register_table_source(table_sources, tname, f"{file_path.name}::{sheet_name}")
             _write_df(con, tname, df)
             imported.append(tname)
+    elif suffix == ".xls":
+        raise ValueError(
+            f"Legacy Excel format '{file_path.name}' (.xls) is not supported out of the box (xlrd is not installed). "
+            "Convert the file to .xlsx or UTF-8 .csv before ingesting."
+        )
     elif suffix in {".sqlite", ".sqlite3", ".db"}:
         scon = sqlite3.connect(f"file:{file_path}?mode=ro", uri=True)
         try:

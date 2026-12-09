@@ -41,19 +41,19 @@ metrics:
       - version: "v1"
         valid_from: "2025-01-01"
         valid_to: "2026-08-01"
-        note: "Историческая формула без вычета возвратов"
+        note: "Историческая формула: только статус paid (без учёта возвратов)"
         sql: |
           SELECT ROUND(SUM(o.net_amount), 2) AS value
           FROM orders o
           JOIN users u USING(user_id)
           WHERE NOT u.is_test
-            AND o.status IN ('paid', 'refunded')
+            AND o.status = 'paid'
             AND o.created_at >= DATE ':start'
             AND o.created_at < DATE ':end'
       - version: "v2"
         valid_from: "2026-08-01"
         valid_to: null
-        note: "Актуальная формула: чистая выручка по подтверждённым продажам (статусы paid и refunded)"
+        note: "Актуальная формула: чистая выручка с учётом возвратов (paid и refunded, где возвраты учтены в net_amount)"
         sql: |
           SELECT ROUND(SUM(o.net_amount), 2) AS value
           FROM orders o

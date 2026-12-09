@@ -42,8 +42,16 @@ def _wilson_bounds(k: float, n: int, z: float) -> tuple[float, float]:
     return max(0.0, center - margin), min(1.0, center + margin)
 
 
-def _guardrail_upper_bound(g_ctrl: pd.Series, g_treat: pd.Series) -> tuple[float, str, str | None]:
-    """Return (one_sided_95_upper, method, failure_reason_if_unverifiable)."""
+def _guardrail_bound(
+    g_ctrl: pd.Series,
+    g_treat: pd.Series,
+    direction: str = "upper_is_bad",
+) -> tuple[float, str, str | None]:
+    """Return (one_sided_95_bound, method, failure_reason_if_unverifiable).
+
+    direction='upper_is_bad': returns one-sided 95% upper bound of (treat - ctrl); safe iff bound < limit.
+    direction='lower_is_bad': returns one-sided 95% lower bound of (treat - ctrl); safe iff bound > limit.
+    """
     z = float(stats.norm.ppf(0.95))
     n_c, n_t = len(g_ctrl), len(g_treat)
     ctrl_vals = set(g_ctrl.unique().tolist())
@@ -53,10 +61,13 @@ def _guardrail_upper_bound(g_ctrl: pd.Series, g_treat: pd.Series) -> tuple[float
     if is_binary:
         p_c = float(g_ctrl.mean())
         p_t = float(g_treat.mean())
-        l_c, _ = _wilson_bounds(float(g_ctrl.sum()), n_c, z)
-        _, u_t = _wilson_bounds(float(g_treat.sum()), n_t, z)
-        upper = float((p_t - p_c) + np.sqrt((u_t - p_t) ** 2 + (p_c - l_c) ** 2))
-        return upper, "Newcombe-Wilson (one-sided 95%)", None
+        l_c, u_c = _wilson_bounds(float(g_ctrl.sum()), n_c, z)
+        l_t, u_t = _wilson_bounds(float(g_treat.sum()), n_t, z)
+        if direction == "upper_is_bad":
+            bound = float((p_t - p_c) + np.sqrt((u_t - p_t) ** 2 + (p_c - l_c) ** 2))
+            return bound, "Newcombe-Wilson (one-sided 95% upper)", None
+        bound = float((p_t - p_c) - np.sqrt((p_t - l_t) ** 2 + (u_c - p_c) ** 2))
+        return bound, "Newcombe-Wilson (one-sided 95% lower)", None
 
     var_c = float(g_ctrl.var(ddof=1))
     var_t = float(g_treat.var(ddof=1))
@@ -74,7 +85,9 @@ def _guardrail_upper_bound(g_ctrl: pd.Series, g_treat: pd.Series) -> tuple[float
     den = ((var_t / n_t) ** 2) / (n_t - 1) + ((var_c / n_c) ** 2) / (n_c - 1)
     df_w = num / den if den > 0 else float(n_c + n_t - 2)
     t_crit = float(stats.t.ppf(0.95, df_w))
-    return float(g_diff + t_crit * g_se), "Welch t (one-sided 95%)", None
+    if direction == "upper_is_bad":
+        return float(g_diff + t_crit * g_se), "Welch t (one-sided 95% upper)", None
+    return float(g_diff - t_crit * g_se), "Welch t (one-sided 95% lower)", None
 
 
 def evaluate_ab(
@@ -94,16 +107,42 @@ def evaluate_ab(
     srm_alpha: float = 0.001,
     expected_units: set | None = None,
     expected_assignments: dict | None = None,
+    primary_direction: str = "higher_is_better",
+    guardrail_direction: str = "upper_is_bad",
 ) -> dict:
     # 1. Contract & ITT checks
+    if primary_direction not in {"higher_is_better", "lower_is_better"}:
+        return {
+            "status": "FAIL",
+            "code": "INVALID_DIRECTION",
+            "detail": f"Invalid primary_direction={primary_direction!r}. Use 'higher_is_better' or 'lower_is_better'.",
+        }
+    if guardrail_direction not in {"upper_is_bad", "lower_is_bad"}:
+        return {
+            "status": "FAIL",
+            "code": "INVALID_DIRECTION",
+            "detail": f"Invalid guardrail_direction={guardrail_direction!r}. Use 'upper_is_bad' or 'lower_is_bad'.",
+        }
     if (guardrail_col is None) != (guardrail_limit is None):
         return {
             "status": "FAIL",
             "code": "INCOMPLETE_GUARDRAIL_SPEC",
             "detail": "Provide both guardrail_col and guardrail_limit together (cannot evaluate safety with only one).",
         }
+    if (ratio_num is None) != (ratio_den is None):
+        return {
+            "status": "FAIL",
+            "code": "INCOMPLETE_RATIO_SPEC",
+            "detail": "Provide both ratio_num and ratio_den together.",
+        }
 
-    required_cols = [unit_col, variant_col, primary_metric]
+    metric_cols = [primary_metric]
+    if covariate is not None:
+        metric_cols.append(covariate)
+    if ratio_num is not None and ratio_den is not None:
+        metric_cols.extend([ratio_num, ratio_den])
+
+    required_cols = [unit_col, variant_col, *metric_cols]
     if guardrail_col is not None:
         required_cols.append(guardrail_col)
     for col in required_cols:
@@ -114,6 +153,19 @@ def evaluate_ab(
                 "detail": (
                     f"Column '{col}' not found in dataset. "
                     "Use run_ab only for A/B experiment queries; for non-A/B SQL or JOIN audits use query_ro."
+                ),
+            }
+
+    for col in dict.fromkeys(metric_cols):
+        na_cnt = int(df[col].isna().sum())
+        if na_cnt > 0:
+            return {
+                "status": "FAIL",
+                "code": "NULL_IN_METRIC",
+                "detail": (
+                    f"Metric column '{col}' contains {na_cnt} NULL value(s). "
+                    "Leaving NULLs from LEFT JOIN silently drops non-converting units and breaks ITT — "
+                    f"use COALESCE({col}, 0) for confirmed zeros."
                 ),
             }
 
@@ -215,7 +267,7 @@ def evaluate_ab(
     ci_lo = float(row_p["effect_size_ci_lower"])
     ci_hi = float(row_p["effect_size_ci_upper"])
     pval = float(row_p["pvalue"])
-    benefit_passed = bool(ci_lo > business_floor)
+    benefit_passed = bool(ci_lo > business_floor) if primary_direction == "higher_is_better" else bool(ci_hi < business_floor)
 
     out: dict = {
         "status": "SRM_INVESTIGATE" if srm_failed else "OK",
@@ -224,6 +276,7 @@ def evaluate_ab(
         "srm": {"pvalue": round(srm_p, 6), "threshold": srm_alpha, "passed": not srm_failed},
         "primary": {
             "metric": primary_metric,
+            "direction": primary_direction,
             "method": "Welch + CUPED (tea-tasting)" if covariate else "Welch (tea-tasting)",
             "covariate": covariate,
             "control_mean": round(float(row_p["control"]), 6),
@@ -280,34 +333,53 @@ def evaluate_ab(
             }
         guardrail_checked = True
         g_diff = float(g_treat.mean() - g_ctrl.mean())
-        g_upper95, g_method, unverifiable_reason = _guardrail_upper_bound(g_ctrl, g_treat)
+        g_bound95, g_method, unverifiable_reason = _guardrail_bound(g_ctrl, g_treat, direction=guardrail_direction)
         if unverifiable_reason is not None:
             safety_passed = False
             launch_blocked_reason = unverifiable_reason
+        elif guardrail_direction == "upper_is_bad":
+            safety_passed = bool(g_bound95 < guardrail_limit)
         else:
-            safety_passed = bool(g_upper95 < guardrail_limit)
-        out["guardrail"] = {
+            safety_passed = bool(g_bound95 > guardrail_limit)
+        g_payload: dict = {
             "metric": guardrail_col,
+            "direction": guardrail_direction,
             "method": g_method,
             "control_mean": round(float(g_ctrl.mean()), 6),
             "treatment_mean": round(float(g_treat.mean()), 6),
             "abs_diff": round(g_diff, 6),
-            "one_sided_95_upper": round(g_upper95, 6),
+            "one_sided_95_bound": round(g_bound95, 6),
             "limit": guardrail_limit,
             "safety_passed": safety_passed,
             "unverifiable_reason": unverifiable_reason,
         }
+        if guardrail_direction == "upper_is_bad":
+            g_payload["one_sided_95_upper"] = round(g_bound95, 6)
+        else:
+            g_payload["one_sided_95_lower"] = round(g_bound95, 6)
+        out["guardrail"] = g_payload
     else:
         launch_blocked_reason = "GUARDRAIL_NOT_CHECKED"
 
+    can_launch = bool((not srm_failed) and itt_verified and benefit_passed and (safety_passed is True))
+    if not can_launch and launch_blocked_reason is None:
+        if srm_failed:
+            launch_blocked_reason = "SRM_FAILED"
+        elif not itt_verified:
+            launch_blocked_reason = "ITT_NOT_VERIFIED"
+        elif not benefit_passed:
+            launch_blocked_reason = "BENEFIT_FLOOR_NOT_MET"
+        elif safety_passed is False:
+            launch_blocked_reason = "GUARDRAIL_FAILED"
+
     out["decision"] = {
-        "launch": bool((not srm_failed) and benefit_passed and (safety_passed is True)),
+        "launch": can_launch,
         "srm_passed": not srm_failed,
         "benefit_passed": benefit_passed,
         "guardrail_checked": guardrail_checked,
         "safety_passed": safety_passed,
         "itt_verified": itt_verified,
-        "blocked_reason": launch_blocked_reason if not ((not srm_failed) and benefit_passed and (safety_passed is True)) else None,
+        "blocked_reason": None if can_launch else launch_blocked_reason,
     }
     return out
 
@@ -323,28 +395,63 @@ def main() -> int:
     parser.add_argument("--control", default="A")
     parser.add_argument("--treatment", default="B")
     parser.add_argument("--primary-metric", required=True)
+    parser.add_argument(
+        "--primary-direction",
+        choices=["higher_is_better", "lower_is_better"],
+        default="higher_is_better",
+        help="Whether higher primary metric is better (default) or lower is better (e.g. latency/churn)",
+    )
     parser.add_argument("--business-floor", type=float, default=0.0)
     parser.add_argument("--covariate", default=None)
     parser.add_argument("--ratio-num", default=None)
     parser.add_argument("--ratio-den", default=None)
     parser.add_argument("--guardrail-col", default=None)
     parser.add_argument("--guardrail-limit", type=float, default=None)
+    parser.add_argument(
+        "--guardrail-direction",
+        choices=["upper_is_bad", "lower_is_bad"],
+        default="upper_is_bad",
+        help="upper_is_bad: increase above limit fails (refunds/errors); lower_is_bad: drop below limit fails (retention)",
+    )
     parser.add_argument("--expected-ratio", default="0.5,0.5")
     parser.add_argument("--srm-alpha", type=float, default=0.001)
     parser.add_argument("--itt-registry-table", default=None, help="Optional assignment table in DuckDB to enforce full ITT")
-    parser.add_argument("--itt-experiment-id", default=None, help="Optional experiment_id filter in assignment table")
+    parser.add_argument("--itt-registry-csv", type=Path, default=None, help="Optional assignment registry CSV (unit_col, variant_col) for --csv mode")
+    parser.add_argument("--itt-experiment-id", default=None, help="Optional experiment_id filter in assignment table/CSV")
     args = parser.parse_args()
 
     expected_assignments: dict | None = None
     if args.csv:
-        if args.itt_registry_table or args.itt_experiment_id:
+        if args.itt_registry_table:
             print(json.dumps({
                 "status": "FAIL",
                 "code": "INVALID_ARGS",
-                "detail": "--itt-registry-table / --itt-experiment-id require --db (not supported with --csv).",
+                "detail": "--itt-registry-table requires --db (use --itt-registry-csv with --csv).",
             }, ensure_ascii=False, indent=2))
             return 2
         df = pd.read_csv(args.csv)
+        if args.itt_registry_csv:
+            reg_df = pd.read_csv(args.itt_registry_csv)
+            if args.itt_experiment_id and "experiment_id" in reg_df.columns:
+                reg_df = reg_df.loc[reg_df["experiment_id"] == args.itt_experiment_id]
+            for req_c in (args.unit_col, args.variant_col):
+                if req_c not in reg_df.columns:
+                    print(json.dumps({
+                        "status": "FAIL",
+                        "code": "MISSING_COLUMN",
+                        "detail": f"Registry CSV missing column '{req_c}'.",
+                    }, ensure_ascii=False, indent=2))
+                    return 2
+            expected_assignments = {}
+            for uid, var in zip(reg_df[args.unit_col].tolist(), reg_df[args.variant_col].tolist()):
+                if uid in expected_assignments and expected_assignments[uid] != var:
+                    print(json.dumps({
+                        "status": "FAIL",
+                        "code": "REGISTRY_CONFLICT",
+                        "detail": f"Registry CSV assigns conflicting variants to {args.unit_col}={uid!r}.",
+                    }, ensure_ascii=False, indent=2))
+                    return 2
+                expected_assignments[uid] = var
     elif args.db and args.sql and args.metrics:
         cfg = yaml.safe_load(args.metrics.read_text(encoding="utf-8"))
         allowed = set(cfg.get("allowed_tables", []))
@@ -405,6 +512,8 @@ def main() -> int:
         expected_ratio=(r_ctrl, r_treat),
         srm_alpha=args.srm_alpha,
         expected_assignments=expected_assignments,
+        primary_direction=args.primary_direction,
+        guardrail_direction=args.guardrail_direction,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["status"] == "OK" else 2

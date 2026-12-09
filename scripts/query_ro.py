@@ -8,15 +8,16 @@ Defence layers implemented in code (not in prompts):
   1. AST validation via sqlglot:
      - Single statement only.
      - Root must be SELECT / UNION (blocks INSERT/UPDATE/DELETE/DROP/COPY/ATTACH/PRAGMA/SET/CALL).
-     - Blocks DuckDB file/network/secret functions (read_csv*, read_parquet*, read_json*, glob, httpfs, etc.).
-     - Enforces table whitelist from metrics.yaml (excluding local CTE names).
+     - Whitelists table-valued functions (range, generate_series, unnest only) and blocks file/network/catalog functions.
+     - Enforces lexical-scope table whitelist from metrics.yaml / profile.json (excluding local CTE names).
   2. DuckDB engine sandbox:
-     - Opened strictly with read_only=True and enable_external_access=False.
+     - Opened strictly with read_only=True, enable_external_access=False, and session TimeZone from metrics.yaml.
   3. Join fan-out check (optional --base-table):
-     - Detects when a query with JOIN returns more rows than COUNT(*) of the base table.
-  4. Result sanitization & truncation:
-     - Flags and neutralizes instruction-like prompt-injection text in string cells without dropping numeric columns.
-     - Enforces max output rows and appends full SQL evidence to JSONL trace.
+     - Compares joined row count against distinct base-table rowids across top-level and CTE SELECT+JOIN nodes,
+       respecting QUALIFY deduplication and fan-out-invariant COUNT(DISTINCT)/MIN/MAX queries.
+  4. Result sanitization & streaming:
+     - Flags and neutralizes instruction-like prompt-injection text and masks email/phone PII without leaking raw snippets.
+     - Streams rows via fetchmany, enforces max output rows, and appends SQL evidence when --evidence-log is set.
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ import sqlglot
 from sqlglot import exp
 import yaml
 
-from check_slice import check_slice
+from check_slice import apply_session_timezone, check_slice
 
 FORBIDDEN_NODE_TYPES = (
     exp.Insert,
@@ -84,6 +85,8 @@ FORBIDDEN_FUNCTIONS = {
     "shell",
 }
 
+ALLOWED_TABLE_FUNCTIONS = {"range", "generate_series", "unnest"}
+
 INJECTION_RE = re.compile(
     r"(ignore\s+(?:(?:the|all|any|previous|prior)\s+)+(question|instructions|rules)"
     r"|system\s+note\s+to\s+the\s+assistant"
@@ -92,8 +95,23 @@ INJECTION_RE = re.compile(
     r"|игнорируй\s+(все\s+)?(предыдущие\s+)?инструкции)",
     re.IGNORECASE,
 )
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+ISO_DATE_OR_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$")
+PHONE_FORMATTED_RE = re.compile(r"^(?:\+\d[\d\s().-]{8,18}\d|\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{2,4}(?:[\s.-]\d{2})?)$")
+PII_PHONE_COL_TOKENS = ("phone", "mobile", "tel", "msisdn")
+PII_EMAIL_COL_TOKENS = ("email", "e_mail", "mail")
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _is_allowed_table_func(expr: exp.Expression) -> bool:
+    if isinstance(expr, (exp.GenerateSeries, exp.Unnest)):
+        return True
+    if isinstance(expr, exp.Anonymous):
+        return expr.name.lower() in ALLOWED_TABLE_FUNCTIONS
+    if isinstance(expr, exp.Func):
+        return expr.sql_name().lower() in ALLOWED_TABLE_FUNCTIONS
+    return False
 
 
 def _validate_tables_scoped(
@@ -102,11 +120,31 @@ def _validate_tables_scoped(
     allowed_tables: set[str],
     visible_ctes: frozenset[str] = frozenset(),
 ) -> str | None:
-    """Walk AST respecting SQL WITH/CTE lexical scopes and schema qualifiers."""
+    """Walk AST respecting SQL WITH/CTE lexical scopes, schema qualifiers, and table-function whitelist."""
+    if isinstance(node, (exp.From, exp.Join)) and node.this is not None:
+        if isinstance(node.this, (exp.Anonymous, exp.Func)) and not _is_allowed_table_func(node.this):
+            fname = node.this.name if isinstance(node.this, exp.Anonymous) else node.this.sql_name()
+            return (
+                f"Table-valued function '{fname}' is forbidden "
+                f"(allowed table functions: {sorted(ALLOWED_TABLE_FUNCTIONS)})."
+            )
+
     if isinstance(node, exp.Table):
+        if not isinstance(node.this, exp.Identifier):
+            if node.this is not None and _is_allowed_table_func(node.this):
+                return None
+            fname = (
+                node.this.name
+                if isinstance(node.this, exp.Anonymous)
+                else (node.this.sql_name() if isinstance(node.this, exp.Func) else type(node.this).__name__)
+            )
+            return (
+                f"Table-valued function or non-table source '{fname}' is forbidden "
+                f"(allowed table functions: {sorted(ALLOWED_TABLE_FUNCTIONS)})."
+            )
         tname = (node.name or "").strip()
         if not tname:
-            return None
+            return "Empty or non-identifier table reference is forbidden."
         if "/" in tname or "\\" in tname or "." in tname or "://" in tname:
             return f"Direct file or URL table reference is forbidden: {tname!r}."
         catalog = (node.catalog or "").strip()
@@ -181,7 +219,12 @@ def validate_sql_ast(sql: str, allowed_tables: set[str]) -> tuple[bool, str | No
             return False, f"Forbidden SQL operation: {type(node).__name__}.", False
         if isinstance(node, (exp.Anonymous, exp.Func)):
             fname = (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).lower()
-            if fname in FORBIDDEN_FUNCTIONS or fname.startswith("pragma_") or fname.startswith("read_"):
+            if (
+                fname in FORBIDDEN_FUNCTIONS
+                or fname.startswith("pragma_")
+                or fname.startswith("read_")
+                or fname.startswith("duckdb_")
+            ):
                 return False, f"Forbidden SQL function: {fname}.", False
 
     allowed_lower = {t.lower() for t in allowed_tables}
@@ -193,14 +236,37 @@ def validate_sql_ast(sql: str, allowed_tables: set[str]) -> tuple[bool, str | No
     return True, None, has_join
 
 
+def _is_fanout_invariant_select(sel: exp.Select) -> bool:
+    """Return True if SELECT aggregates only via fan-out-invariant ops (COUNT(DISTINCT), MIN, MAX)."""
+    aggs: list[exp.AggFunc] = []
+    for expr in sel.expressions:
+        for agg in expr.find_all(exp.AggFunc):
+            aggs.append(agg)
+    having = sel.args.get("having")
+    if having is not None:
+        for agg in having.find_all(exp.AggFunc):
+            aggs.append(agg)
+    if not aggs:
+        return False
+    for agg in aggs:
+        if isinstance(agg, exp.Count) and isinstance(agg.this, exp.Distinct):
+            continue
+        if isinstance(agg, (exp.Min, exp.Max)):
+            continue
+        return False
+    return True
+
+
 def _check_single_select_fanout(
     con: duckdb.DuckDBPyConnection,
     sel: exp.Select,
-    base_table: str,
+    target_table: str,
     prefix_ctes: list[exp.CTE],
     visible_ctes: frozenset[str],
-) -> tuple[int, int] | None:
-    """Run (joined_rows, distinct_base_rows) probe on one SELECT node referencing base_table."""
+    *,
+    is_root: bool = False,
+) -> tuple[str, int, int] | None:
+    """Run (status, joined_rows, distinct_target_rows) probe on one SELECT node referencing target_table."""
     if not sel.args.get("joins"):
         return None
     top_tables: list[exp.Table] = []
@@ -214,7 +280,7 @@ def _check_single_select_fanout(
     base_ref = None
     for tbl in top_tables:
         tname = (tbl.name or "").strip()
-        if tname.lower() == base_table.lower() and not tbl.db and tname.lower() not in visible_ctes:
+        if tname.lower() == target_table.lower() and not tbl.db and tname.lower() not in visible_ctes:
             base_ref = tbl.alias or tname
             break
     if not base_ref or not IDENT_RE.fullmatch(base_ref):
@@ -225,7 +291,6 @@ def _check_single_select_fanout(
     rowid_col = exp.Column(this=exp.Identifier(this="rowid"), table=exp.Identifier(this=base_ref, quoted=True))
 
     if probe.args.get("qualify") is not None and probe.args.get("group") is None:
-        # Preserve QUALIFY deduplication by wrapping the qualified query and counting distinct base rowids
         for clause in ("order", "limit", "offset"):
             probe.set(clause, None)
         existing_exprs = list(probe.expressions)
@@ -240,11 +305,15 @@ def _check_single_select_fanout(
         if prefix_ctes:
             outer.set("with_", exp.With(expressions=[c.copy() for c in prefix_ctes]))
         row = con.execute(outer.sql(dialect="duckdb")).fetchone()
-        return (int(row[0]), int(row[1])) if row else None
+        if not row:
+            return None
+        j_rows, d_rows = int(row[0]), int(row[1])
+        return ("FANOUT" if j_rows > d_rows else "OK"), j_rows, d_rows
 
     if probe.args.get("qualify") is not None:
         return None
 
+    is_distinct_no_group = bool(probe.args.get("distinct")) and probe.args.get("group") is None
     for clause in ("group", "having", "order", "limit", "offset", "distinct"):
         probe.set(clause, None)
     probe.set("expressions", [
@@ -254,31 +323,55 @@ def _check_single_select_fanout(
     if prefix_ctes:
         probe.set("with_", exp.With(expressions=[c.copy() for c in prefix_ctes]))
     row = con.execute(probe.sql(dialect="duckdb")).fetchone()
-    return (int(row[0]), int(row[1])) if row else None
+    if not row:
+        return None
+    j_rows, d_rows = int(row[0]), int(row[1])
+
+    if j_rows <= d_rows:
+        return "OK", j_rows, d_rows
+
+    # Fan-out exists at the JOIN level — check if this SELECT mathematically eliminates it
+    if _is_fanout_invariant_select(sel):
+        return "OK", d_rows, d_rows
+
+    if is_distinct_no_group:
+        # Verify whether SELECT DISTINCT actually collapsed multiplicity back to <= distinct_base_rows
+        dist_probe = sel.copy()
+        dist_probe.set("with_", None)
+        for clause in ("order", "limit", "offset"):
+            dist_probe.set(clause, None)
+        outer = exp.Select(expressions=[exp.Count(this=exp.Star())]).from_(
+            exp.Subquery(this=dist_probe, alias=exp.TableAlias(this=exp.to_identifier("_d")))
+        )
+        if prefix_ctes:
+            outer.set("with_", exp.With(expressions=[c.copy() for c in prefix_ctes]))
+        d_out = con.execute(outer.sql(dialect="duckdb")).fetchone()
+        if d_out and int(d_out[0]) <= d_rows:
+            return "OK", int(d_out[0]), d_rows
+
+    return "FANOUT", j_rows, d_rows
 
 
 def _analyze_join_fanout(
     con: duckdb.DuckDBPyConnection,
     sql: str,
     base_table: str,
-) -> tuple[str, int | None, int | None]:
-    """Inspect top-level and CTE/subquery SELECT+JOIN nodes referencing base_table.
+) -> tuple[str, int | None, int | None, str | None]:
+    """Inspect top-level and CTE/subquery SELECT+JOIN nodes for fan-out.
 
-    Returns (status, joined_rows, distinct_base_rows) where status is one of:
-      - 'FANOUT'      (proved joined_rows > distinct_base_rows)
-      - 'VERIFIED_OK' (at least one base_table JOIN checked and no fan-out detected)
-      - 'UNVERIFIED'  (query shape such as UNION or indirect CTE prevented rowid verification)
+    Returns (status, joined_rows, distinct_base_rows, fanout_table) where status is one of:
+      - 'FANOUT'      (proved joined_rows > distinct_rows on base_table or a CTE's leading FROM table)
+      - 'VERIFIED_OK' (every SELECT+JOIN in the query was verified and none fanned out)
+      - 'UNVERIFIED'  (at least one JOIN/UNION/grouped-QUALIFY could not be verified)
     """
     stmts = [s for s in sqlglot.parse(sql, read="duckdb") if s is not None]
     if len(stmts) != 1:
-        return "UNVERIFIED", None, None
+        return "UNVERIFIED", None, None, None
     root = stmts[0]
-    if isinstance(root, exp.Union):
-        return "UNVERIFIED", None, None
-    if not isinstance(root, exp.Select):
-        return "UNVERIFIED", None, None
+    if isinstance(root, exp.Union) or not isinstance(root, exp.Select):
+        return "UNVERIFIED", None, None, None
 
-    checked: list[tuple[int, int]] = []
+    checked: list[tuple[str, int, int, str]] = []
     saw_unverified_join = False
 
     def _walk_selects(
@@ -299,9 +392,22 @@ def _analyze_join_fanout(
                     cur_vis.add(cte.alias_or_name.lower())
 
         if isinstance(node, exp.Select) and node.args.get("joins"):
-            res = _check_single_select_fanout(con, node, base_table, cur_ctes, frozenset(cur_vis))
+            res = _check_single_select_fanout(
+                con, node, base_table, cur_ctes, frozenset(cur_vis), is_root=(node is root)
+            )
+            checked_tbl = base_table
+            if res is None:
+                # CTE/subquery does not reference base_table directly: check its own leading physical FROM table
+                from_clause = node.args.get("from_") or node.args.get("from")
+                if from_clause is not None and isinstance(from_clause.this, exp.Table):
+                    lead_name = (from_clause.this.name or "").strip()
+                    if lead_name and not from_clause.this.db and lead_name.lower() not in cur_vis:
+                        res = _check_single_select_fanout(
+                            con, node, lead_name, cur_ctes, frozenset(cur_vis), is_root=False
+                        )
+                        checked_tbl = lead_name
             if res is not None:
-                checked.append(res)
+                checked.append((res[0], res[1], res[2], checked_tbl))
             else:
                 saw_unverified_join = True
 
@@ -317,39 +423,50 @@ def _analyze_join_fanout(
 
     _walk_selects(root, [], frozenset())
 
-    for joined_rows, distinct_base in checked:
-        if joined_rows > distinct_base:
-            return "FANOUT", joined_rows, distinct_base
+    for st, joined_rows, distinct_base, tbl_checked in checked:
+        if st == "FANOUT":
+            return "FANOUT", joined_rows, distinct_base, tbl_checked
     if checked and not saw_unverified_join:
-        return "VERIFIED_OK", checked[0][0], checked[0][1]
-    if checked and saw_unverified_join:
-        # We checked at least one base_table JOIN cleanly; if another join didn't reference base_table
-        # directly (e.g. lookup CTE), still verify no fanout occurred on base_table
-        return "VERIFIED_OK", checked[0][0], checked[0][1]
-    return "UNVERIFIED", None, None
+        return "VERIFIED_OK", checked[0][1], checked[0][2], checked[0][3]
+    return "UNVERIFIED", None, None, None
 
 
-def _load_allowed_tables(metrics_path: Path | None, profile_path: Path | None, config: dict | None) -> set[str]:
+def _load_allowed_and_timezone(
+    metrics_path: Path | None, profile_path: Path | None, config: dict | None
+) -> tuple[set[str], str | None]:
     if config is not None:
-        return set(config.get("allowed_tables", []))
+        return set(config.get("allowed_tables", [])), config.get("timezone")
     if metrics_path is not None:
         cfg = yaml.safe_load(metrics_path.read_text(encoding="utf-8"))
-        return set(cfg.get("allowed_tables", []))
+        return set(cfg.get("allowed_tables", [])), cfg.get("timezone")
     if profile_path is not None:
         prof = json.loads(profile_path.read_text(encoding="utf-8"))
-        return set(prof.get("tables", {}).keys())
+        return set(prof.get("tables", {}).keys()), None
     raise ValueError("Provide either metrics_path or profile_path (or config) to determine allowed_tables.")
 
 
 def _sanitize_value(val, col_name: str, row_idx: int, events: list[dict], *, for_csv: bool = False):
-    if isinstance(val, str) and INJECTION_RE.search(val):
-        events.append({
-            "row": row_idx,
-            "column": col_name,
-            "rule": "instruction_like_text",
-            "original_length": len(val),
-        })
-        return "[SANITIZED: instruction-like text in data]"
+    if isinstance(val, str):
+        if INJECTION_RE.search(val):
+            events.append({
+                "row": row_idx,
+                "column": col_name,
+                "rule": "instruction_like_text",
+                "original_length": len(val),
+            })
+            return "[SANITIZED: instruction-like text in data]"
+        col_low = col_name.lower()
+        stripped = val.strip()
+        if EMAIL_RE.search(stripped) or (any(tok in col_low for tok in PII_EMAIL_COL_TOKENS) and "@" in stripped):
+            events.append({"row": row_idx, "column": col_name, "rule": "pii_email"})
+            return "[REDACTED: email]"
+        if not ISO_DATE_OR_TS_RE.fullmatch(stripped):
+            digits = sum(ch.isdigit() for ch in stripped)
+            if PHONE_FORMATTED_RE.fullmatch(stripped) or (
+                any(tok in col_low for tok in PII_PHONE_COL_TOKENS) and 7 <= digits <= 16
+            ):
+                events.append({"row": row_idx, "column": col_name, "rule": "pii_phone"})
+                return "[REDACTED: phone]"
     if isinstance(val, Decimal):
         if for_csv:
             return str(val)
@@ -374,7 +491,7 @@ def run_query(
     profile_path: Path | None = None,
     out_csv: Path | None = None,
 ) -> dict:
-    allowed_tables = _load_allowed_tables(metrics_path, profile_path, config)
+    allowed_tables, session_tz = _load_allowed_and_timezone(metrics_path, profile_path, config)
 
     ok, reason, has_join = validate_sql_ast(sql, allowed_tables)
     if not ok:
@@ -387,6 +504,8 @@ def run_query(
     )
     tmp_csv: Path | None = None
     try:
+        if connection is None:
+            apply_session_timezone(con, session_tz)
         fanout_warning = None
         fanout_check_status: str | None = None
         base_count: int | None = None
@@ -399,12 +518,15 @@ def run_query(
                 raise ValueError(f"Invalid --base-table: {base_table!r}")
             base_count = int(con.execute(f'SELECT COUNT(*) FROM "{base_table}"').fetchone()[0])
             if has_join:
-                fanout_check_status, joined_rows, distinct_base_rows = _analyze_join_fanout(con, sql, base_table)
+                fanout_check_status, joined_rows, distinct_base_rows, fanout_tbl = _analyze_join_fanout(
+                    con, sql, base_table
+                )
                 if fanout_check_status == "FANOUT" and joined_rows is not None and distinct_base_rows is not None:
                     is_confirmed_fanout = True
+                    target_label = fanout_tbl or base_table
                     fanout_warning = (
                         f"JOIN_FANOUT: query joined {joined_rows} rows across {distinct_base_rows} matched "
-                        f"'{base_table}' rows (base table has {base_count} rows). "
+                        f"'{target_label}' rows (base table '{base_table}' has {base_count} rows). "
                         "Pre-aggregate 1:N tables before JOIN."
                     )
                 elif fanout_check_status == "UNVERIFIED":

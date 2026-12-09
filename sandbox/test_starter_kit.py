@@ -984,3 +984,233 @@ def test_check_ml_rejects_empty_nat_missing_group_nan_bootstrap_bad_gold_and_str
     dsl_df = pd.DataFrame({"x": [1.0, 2.0]})
     str_mult_plan = {"features": [{"name": "ai_bomb", "expression": "'a' * 100000"}]}
     assert check_ml.validate_dsl_plan(str_mult_plan, dsl_df, {"x"})["status"] == "REJECTED"
+
+
+# --- 7. Opus 5.5 audit P0/P1/P2 regression suite ---
+
+def test_query_ro_blocks_table_function_bypasses_and_allows_safe_generators(sandbox_db: Path):
+    for bad_sql in [
+        "SELECT * FROM query_table('users')",
+        "SELECT * FROM query('SELECT * FROM users')",
+        "SELECT * FROM duckdb_tables()",
+        "SELECT * FROM duckdb_columns()",
+        "SELECT * FROM orders JOIN query_table('users') ON 1=1",
+    ]:
+        ok, reason, _ = query_ro.validate_sql_ast(bad_sql, {"orders"})
+        assert ok is False, (bad_sql, reason)
+
+    for ok_sql in [
+        "SELECT * FROM range(3)",
+        "SELECT * FROM generate_series(1, 3)",
+        "SELECT * FROM UNNEST([1, 2])",
+    ]:
+        res = query_ro.run_query(sandbox_db, METRICS, ok_sql)
+        assert res["status"] == "OK", (ok_sql, res)
+
+
+def test_query_ro_cte_payments_x_refunds_count_distinct_pii_and_timezone(sandbox_db: Path, tmp_path: Path):
+    db_path = tmp_path / "shop.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        con.execute("CREATE TABLE orders (order_id INT, user_id INT, email VARCHAR, phone VARCHAR, created_day VARCHAR)")
+        con.execute(
+            "INSERT INTO orders VALUES "
+            "(1, 10, 'alice@example.com', '+7 (999) 123-45-67', '2026-08-30'), "
+            "(2, 10, 'bob@example.com', '555-123-4567', '2026-08-31')"
+        )
+        con.execute("CREATE TABLE payments (pay_id INT, order_id INT, amount DOUBLE)")
+        con.execute("INSERT INTO payments VALUES (1, 1, 100), (2, 1, 50), (3, 2, 70)")
+        con.execute("CREATE TABLE refunds (ref_id INT, order_id INT, amount DOUBLE)")
+        con.execute("INSERT INTO refunds VALUES (1, 1, 10), (2, 1, 20), (3, 2, 5)")
+    finally:
+        con.close()
+
+    prof = tmp_path / "prof.json"
+    prof.write_text(json.dumps({"tables": {"orders": {}, "payments": {}, "refunds": {}}}), encoding="utf-8")
+
+    # 1) Classic payments x refunds fan-out buried inside CTE must be caught as FANOUT (not VERIFIED_OK!)
+    pay_ref_sql = (
+        "WITH x AS ("
+        "  SELECT p.order_id, SUM(p.amount) AS paid "
+        "  FROM payments p JOIN refunds r USING(order_id) GROUP BY 1"
+        ") "
+        "SELECT SUM(x.paid) AS total FROM orders o JOIN x USING(order_id)"
+    )
+    res_pr = query_ro.run_query(db_path, None, pay_ref_sql, base_table="orders", profile_path=prof)
+    assert res_pr["fanout_check_status"] == "FANOUT", res_pr
+    assert res_pr["fanout_warning"] is not None and "JOIN_FANOUT" in res_pr["fanout_warning"]
+
+    # 2) Fan-out-invariant COUNT(DISTINCT) and deduplicating SELECT DISTINCT must NOT false-positive
+    res_cd = query_ro.run_query(
+        sandbox_db,
+        METRICS,
+        "SELECT COUNT(DISTINCT u.user_id) AS buyers FROM users u JOIN orders o USING(user_id)",
+        base_table="users",
+    )
+    assert res_cd["status"] == "OK"
+    assert res_cd["fanout_check_status"] == "VERIFIED_OK", res_cd
+    assert res_cd["fanout_warning"] is None
+
+    res_sd_ok = query_ro.run_query(
+        sandbox_db,
+        METRICS,
+        "SELECT DISTINCT u.user_id FROM users u JOIN orders o USING(user_id)",
+        base_table="users",
+    )
+    assert res_sd_ok["fanout_check_status"] == "VERIFIED_OK" and res_sd_ok["fanout_warning"] is None
+
+    res_sd_bad = query_ro.run_query(
+        sandbox_db,
+        METRICS,
+        "SELECT DISTINCT u.user_id, o.order_id FROM users u JOIN orders o USING(user_id)",
+        base_table="users",
+    )
+    assert res_sd_bad["fanout_check_status"] == "FANOUT"
+
+    # 3) PII (email/phone) masked in stdout & CSV while ISO dates stay intact
+    pii_csv = tmp_path / "pii.csv"
+    res_pii = query_ro.run_query(
+        db_path, None, "SELECT order_id, email, phone, created_day FROM orders ORDER BY order_id",
+        profile_path=prof, out_csv=pii_csv,
+    )
+    dumped = json.dumps(res_pii)
+    assert "alice@example.com" not in dumped and "123-45-67" not in dumped
+    assert res_pii["rows"][0]["email"] == "[REDACTED: email]"
+    assert res_pii["rows"][0]["phone"] == "[REDACTED: phone]"
+    assert res_pii["rows"][0]["created_day"] == "2026-08-30"
+    assert "alice@example.com" not in pii_csv.read_text(encoding="utf-8")
+
+    # 4) Session TimeZone from metrics.yaml actually affects TIMESTAMPTZ -> DATE casts
+    tz_sql = "SELECT CAST(TIMESTAMPTZ '2026-01-31 22:30:00+00' AS DATE) AS d FROM orders LIMIT 1"
+    res_utc = query_ro.run_query(db_path, None, tz_sql, config={"allowed_tables": ["orders"], "timezone": "UTC"})
+    res_msk = query_ro.run_query(db_path, None, tz_sql, config={"allowed_tables": ["orders"], "timezone": "Europe/Moscow"})
+    assert res_utc["rows"][0]["d"] == "2026-01-31"
+    assert res_msk["rows"][0]["d"] == "2026-02-01"
+
+
+def test_run_ab_blocks_null_metrics_enforces_directions_and_requires_itt_for_launch(tmp_path: Path, monkeypatch):
+    rng = np.random.default_rng(11)
+    n = 1000
+    uids = list(range(1, 2 * n + 1))
+    variants = ["A"] * n + ["B"] * n
+    assignments = dict(zip(uids, variants))
+
+    # 1) NULL in primary_metric silently breaks ITT -> must FAIL with NULL_IN_METRIC
+    df_null = pd.DataFrame({
+        "user_id": uids,
+        "variant": variants,
+        "rev": [np.nan if i % 5 == 0 else 100.0 for i in range(2 * n)],
+        "refund": [0] * (2 * n),
+    })
+    res_null = run_ab.evaluate_ab(
+        df_null, "user_id", "variant", "A", "B", "rev",
+        guardrail_col="refund", guardrail_limit=0.05, expected_assignments=assignments,
+    )
+    assert res_null["status"] == "FAIL" and res_null["code"] == "NULL_IN_METRIC"
+
+    # 2) Retention guardrail (lower_is_bad) dropping -5pp must FAIL safety even with limit=-0.01
+    df_ret = pd.DataFrame({
+        "user_id": uids,
+        "variant": variants,
+        "rev": np.concatenate([rng.normal(100, 10, n), rng.normal(120, 10, n)]),
+        "retained": np.concatenate([
+            np.array([1] * 800 + [0] * 200),
+            np.array([1] * 750 + [0] * 250),
+        ]),
+    })
+    res_ret = run_ab.evaluate_ab(
+        df_ret, "user_id", "variant", "A", "B", "rev",
+        business_floor=5.0,
+        guardrail_col="retained",
+        guardrail_limit=-0.01,
+        guardrail_direction="lower_is_bad",
+        expected_assignments=assignments,
+    )
+    assert res_ret["status"] == "OK"
+    assert res_ret["guardrail"]["safety_passed"] is False
+    assert res_ret["decision"]["launch"] is False
+
+    # 3) Lower-is-better primary (latency drop -10ms) + safe guardrail + verified ITT -> launch=True
+    df_lat = pd.DataFrame({
+        "user_id": uids,
+        "variant": variants,
+        "latency_ms": np.concatenate([rng.normal(200, 10, n), rng.normal(190, 10, n)]),
+        "err": np.concatenate([np.array([1] * 10 + [0] * 990), np.array([1] * 10 + [0] * 990)]),
+    })
+    res_lat = run_ab.evaluate_ab(
+        df_lat, "user_id", "variant", "A", "B", "latency_ms",
+        business_floor=-5.0,
+        primary_direction="lower_is_better",
+        guardrail_col="err",
+        guardrail_limit=0.02,
+        guardrail_direction="upper_is_bad",
+        expected_assignments=assignments,
+    )
+    assert res_lat["status"] == "OK"
+    assert res_lat["primary"]["benefit_passed"] is True
+    assert res_lat["guardrail"]["safety_passed"] is True
+    assert res_lat["decision"]["launch"] is True
+
+    # 4) Without ITT registry, launch MUST be False (blocked_reason=ITT_NOT_VERIFIED)
+    res_no_itt = run_ab.evaluate_ab(
+        df_lat, "user_id", "variant", "A", "B", "latency_ms",
+        business_floor=-5.0,
+        primary_direction="lower_is_better",
+        guardrail_col="err",
+        guardrail_limit=0.02,
+        guardrail_direction="upper_is_bad",
+    )
+    assert res_no_itt["decision"]["itt_verified"] is False
+    assert res_no_itt["decision"]["launch"] is False
+    assert res_no_itt["decision"]["blocked_reason"] == "ITT_NOT_VERIFIED"
+
+    # 5) CLI --csv + --itt-registry-csv verifies ITT end-to-end
+    data_csv = tmp_path / "ab.csv"
+    reg_csv = tmp_path / "reg.csv"
+    df_lat.to_csv(data_csv, index=False)
+    df_lat[["user_id", "variant"]].to_csv(reg_csv, index=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_ab.py",
+            "--csv", str(data_csv),
+            "--itt-registry-csv", str(reg_csv),
+            "--primary-metric", "latency_ms",
+            "--primary-direction", "lower_is_better",
+            "--business-floor", "-5.0",
+            "--guardrail-col", "err",
+            "--guardrail-limit", "0.02",
+        ],
+    )
+    assert run_ab.main() == 0
+
+
+def test_ingest_preserves_leading_zero_keys_and_64bit_ids_and_rejects_xls(tmp_path: Path):
+    csv_path = tmp_path / "keys.csv"
+    csv_path.write_text(
+        "inn,big_id,is_test,amount\n"
+        "007712345678,9007199254740993,True,10.25\n"
+        "012345678901,,False,0.50\n"
+        "999999999999,9007199254740995,True,0\n",
+        encoding="utf-8",
+    )
+    json_path = tmp_path / "codes.json"
+    json_path.write_text('[{"code": "01234", "val": 5}, {"code": "00999", "val": 6}]', encoding="utf-8")
+    xls_path = tmp_path / "legacy.xls"
+    xls_path.write_bytes(b"fake-xls")
+
+    con = duckdb.connect(str(tmp_path / "keys.duckdb"))
+    try:
+        ingest_and_profile._ingest_local_file(con, csv_path, [])
+        ingest_and_profile._ingest_local_file(con, json_path, [])
+        rows = con.execute('SELECT inn, big_id, is_test, amount FROM "keys" ORDER BY inn').fetchall()
+        assert rows[0] == ("007712345678", 9007199254740993, True, 10.25)
+        assert rows[1] == ("012345678901", None, False, 0.5)
+        assert rows[2] == ("999999999999", 9007199254740995, True, 0.0)
+        jrows = con.execute('SELECT code, val FROM "codes" ORDER BY code').fetchall()
+        assert jrows == [("00999", 6), ("01234", 5)]
+        with pytest.raises(ValueError, match="xlrd"):
+            ingest_and_profile._ingest_local_file(con, xls_path, [])
+    finally:
+        con.close()

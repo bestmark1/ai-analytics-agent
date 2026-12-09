@@ -2,7 +2,7 @@
 name: ai-analytics-agent
 description: |
   Подключение, онбординг и работа аналитического агента поверх любых данных проекта
-  (CSV, TSV, Excel, JSON, Parquet, SQLite, DuckDB, read-only PostgreSQL, MySQL, ClickHouse):
+  (CSV, TSV, Excel .xlsx, JSON, Parquet, SQLite, DuckDB, read-only PostgreSQL, MySQL, ClickHouse):
   автопрофилирование и поиск «мин», версионированный metrics.yaml, жёсткий preflight-стоп,
   защищённый read-only SQL (sqlglot + DuckDB RO), диагностика просадок, A/B-тесты (tea-tasting)
   и ML-проверки антиутечек.
@@ -42,7 +42,8 @@ description: |
 2. Прочитай `profile.json` и сопроводительную документацию (`.md`, JSON-справочники): проверь `detected_traps` (`DIRTY_COLUMN_NAME`, `DIRTY_STRING_WHITESPACE`, `NUMERIC_STRING_WITH_SENTINELS`, `FORMATTED_NUMERIC_STRING`, `DUPLICATE_PRIMARY_KEY`), ключи соединений (уникальность, пробелы, регистр), `NULL` (строковые категории `"None"`/`"NA"` не стираются в `NULL`), вложенные массивы (`is_nested: true` и `empty_list_count` — в JSON пустой список `[]` часто играет роль wildcard, фильтруй через `len(col) = 0 OR list_contains(col, val)`), единицы измерения и строки-итоги (`US-TOTAL`, `Total`). Не додумывай недокументированные правила (например, приоритет/first-match при пересечении тарифов или произвольную дедупликацию конфликтующих меток по `rowid`) — сверяй с текстом правил и фиксируй неоднозначности в `Unknowns`.
 3. Считай и выгружай через `query_ro.py --db snapshot.duckdb --profile profile.json --sql "..." --base-table <базовая_таблица> [--out-csv result.csv]`:
    - `--profile profile.json` задаёт `allowed_tables` без создания `metrics.yaml`.
-   - `--base-table` ловит `JOIN_FANOUT` даже при фильтрации `WHERE`, селективном `INNER JOIN`, `GROUP BY` и `LIMIT` (сравнивает число соединённых строк с числом уникальных `rowid` базовой таблицы).
+   - `--base-table` (таблица, чья гранулярность совпадает с гранулярностью ответа) ловит `JOIN_FANOUT` в верхнеуровневых и CTE-запросах (сравнивая число соединённых строк с уникальными `rowid`, не давая ложных тревог на `COUNT(DISTINCT)`/`QUALIFY`); при `JOIN_FANOUT_UNVERIFIED` проверь уникальность ключа отдельным `COUNT(*)` vs `COUNT(DISTINCT key)`.
+   - Никогда не выбирай сырые PII (`email`, `phone`, `passport`, ФИО) в контекст облачной LLM — работай через агрегаты и ID (`query_ro.py` дополнительно маскирует найденные email/телефоны).
    - `--out-csv` экспортирует все санитизированные строки проверенного read-only SQL в UTF-8 CSV (`\n`, превью до 5 строк в stdout); при `JOIN_FANOUT` с `--base-table` экспорт блокируется (`BLOCKED`, файл на диск не пишется). Если дальше нужны статистика/регрессия/ML в Python (`scipy`, `sklearn`), передавай туда проверенный CSV из `--out-csv` и сохраняй нужную гранулярность наблюдений (не схлопывай панель `(entity, year)` до `entity`, если показатели заданы по годам).
 
 ---
@@ -115,12 +116,12 @@ description: |
 uv run /Users/bestmark1/Documents/AI_projects/ai-analytics-agent/scripts/run_ab.py \
   --db ~/.local/state/ai-analytics-agent/<slug>/snapshot.duckdb \
   --metrics <project>/analytics/metrics.yaml \
-  --sql "<SELECT 1 row per randomization unit ...>" \
+  --sql "<SELECT 1 row per randomization unit, COALESCE(metric, 0) ...>" \
   --itt-registry-table experiment_assignments \
-  --primary-metric <col> --business-floor <floor> \
-  --guardrail-col <g_col> --guardrail-limit <limit>
+  --primary-metric <col> --primary-direction higher_is_better --business-floor <floor> \
+  --guardrail-col <g_col> --guardrail-direction upper_is_bad --guardrail-limit <limit>
 ```
-Скрипт жёстко блокирует `UNIT_GRAIN_VIOLATION` (заказы вместо юзеров), `UNEXPECTED_VARIANT` и `ITT_VIOLATION` (по точным парам `(unit_id, variant)` против реестра), проверяет SRM (`p < 0,001`), считает Welch/CUPED/ratio и выдаёт `decision.launch = true` только при пройденных SRM, `business_floor` **и** явно проверенном guardrail (`--guardrail-col` + `--guardrail-limit`; без guardrail `launch = false`).
+Скрипт жёстко блокирует `UNIT_GRAIN_VIOLATION` (заказы вместо юзеров), `NULL_IN_METRIC` (незаполненные нули после `LEFT JOIN`), `UNEXPECTED_VARIANT` и `ITT_VIOLATION` (по точным парам `(unit_id, variant)` против реестра; для `--csv` есть `--itt-registry-csv`), проверяет SRM (`p < 0,001`), учитывает направления метрик (`higher_is_better`/`lower_is_better`, `upper_is_bad`/`lower_is_bad`) и выдаёт `decision.launch = true` только при **одновременно** пройденных SRM, `itt_verified`, `business_floor` и `guardrail`.
 
 ## Режим 4 · ML-проверки (подключается по требованию)
 Прочитай `references/ml-guardrails.md`. Используй детерминированные проверки:

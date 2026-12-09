@@ -26,6 +26,17 @@ import duckdb
 import yaml
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+TZ_RE = re.compile(r"^[A-Za-z0-9_/+:-]{1,64}$")
+
+
+def apply_session_timezone(con: duckdb.DuckDBPyConnection, tz: str | None) -> None:
+    """Apply timezone from metrics.yaml to DuckDB session so TIMESTAMPTZ casts match contract."""
+    if not tz:
+        return
+    tz_clean = str(tz).strip()
+    if not TZ_RE.fullmatch(tz_clean):
+        raise ValueError(f"Unsafe timezone string in metrics.yaml: {tz!r}")
+    con.execute(f"SET TimeZone = '{tz_clean}'")
 
 
 def _safe_ident(name: str) -> str:
@@ -129,6 +140,7 @@ def check_slice(
         str(db_path), read_only=True, config={"enable_external_access": False}
     )
     try:
+        apply_session_timezone(con, cfg.get("timezone"))
         checks = cfg.get("data_checks", {})
 
         # 2. Check _watermarks (freshness + sampling)
