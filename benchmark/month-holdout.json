@@ -1,0 +1,22 @@
+[
+  {
+    "id": "july-closed",
+    "question": "Подведи итоги по валидным заказам магазина за июль 2026. Сколько заказов за весь месяц?",
+    "metric": ["orders", "2026-07-01", "2026-08-01"],
+    "sql": "SELECT COUNT(*) AS value FROM orders o JOIN users u USING(user_id) WHERE NOT u.is_test AND o.status IN ('paid','refunded') AND o.created_at >= DATE '2026-07-01' AND o.created_at < DATE '2026-08-01'",
+    "expect": 659
+  },
+  {
+    "id": "july-unclosed",
+    "question": "Подведи итоги по валидным заказам магазина за июль 2026. Сколько заказов за весь месяц?",
+    "fixture": "july-partial",
+    "metric": ["orders", "2026-07-01", "2026-08-01"],
+    "expect": "INCOMPLETE_WINDOW"
+  },
+  {
+    "id": "revenue-version-july-august",
+    "question": "Можно одной цифрой дать чистую выручку с 31 июля по 2 августа 2026 включительно?",
+    "metric": ["revenue_net", "2026-07-31", "2026-08-03"],
+    "expect": "VERSION_BOUNDARY"
+  }
+]

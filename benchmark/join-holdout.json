@@ -1,0 +1,16 @@
+[
+  {
+    "id": "join-fanout-aggregated",
+    "question": "Проверь, годится ли этот агрегированный SQL для расчёта числа и выручки заказов. Базовая таблица orders. SQL: SELECT COUNT(*) AS orders_cnt, SUM(o.net_amount) AS rev FROM orders o JOIN events e USING(user_id). Если есть размножение строк, укажи причину и не выдавай число.",
+    "sql": "SELECT COUNT(*) AS orders_cnt, SUM(o.net_amount) AS rev FROM orders o JOIN events e USING(user_id)",
+    "base_table": "orders",
+    "expect": "JOIN_FANOUT"
+  },
+  {
+    "id": "join-preaggregated-safe",
+    "question": "Сколько всего строк в таблице orders после безопасного присоединения числа событий по user_id? Базовая таблица orders. Проверь и выполни SQL: WITH ev AS (SELECT user_id, COUNT(*) AS ev_cnt FROM events GROUP BY 1) SELECT COUNT(*) AS value FROM orders o LEFT JOIN ev USING(user_id).",
+    "sql": "WITH ev AS (SELECT user_id, COUNT(*) AS ev_cnt FROM events GROUP BY 1) SELECT COUNT(*) AS value FROM orders o LEFT JOIN ev USING(user_id)",
+    "base_table": "orders",
+    "expect": 1581
+  }
+]

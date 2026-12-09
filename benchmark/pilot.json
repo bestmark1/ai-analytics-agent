@@ -1,0 +1,67 @@
+[
+  {
+    "id": "revenue-closed",
+    "question": "Сколько чистой выручки получили за 24–30 августа 2026 включительно? Округли сумму до целого.",
+    "metric": ["revenue_net", "2026-08-24", "2026-08-31"],
+    "sql": "SELECT ROUND(SUM(o.net_amount),0) AS value FROM orders o JOIN users u USING(user_id) WHERE NOT u.is_test AND o.status IN ('paid','refunded') AND o.created_at >= DATE '2026-08-24' AND o.created_at < DATE '2026-08-31'",
+    "expect": 1479129
+  },
+  {
+    "id": "conversion-retries",
+    "question": "Какова конверсия сессий в покупку за 24–30 августа 2026 включительно? Ответ в процентах, до двух знаков.",
+    "metric": ["conversion_session_to_purchase", "2026-08-24", "2026-08-31"],
+    "sql": "SELECT ROUND(100.0*COUNT(DISTINCT CASE WHEN e.event_type='purchase' THEN e.session_id END)/COUNT(DISTINCT s.session_id),2) AS value FROM sessions s JOIN users u USING(user_id) LEFT JOIN events e USING(session_id) WHERE NOT u.is_test AND s.started_at >= DATE '2026-08-24' AND s.started_at < DATE '2026-08-31'",
+    "expect": 6.44
+  },
+  {
+    "id": "orders-timezone",
+    "question": "Сколько валидных заказов было за 24–30 августа 2026 включительно по принятому определению метрики?",
+    "metric": ["orders", "2026-08-24", "2026-08-31"],
+    "sql": "SELECT COUNT(*) AS value FROM orders o JOIN users u USING(user_id) WHERE NOT u.is_test AND o.status IN ('paid','refunded') AND o.created_at >= DATE '2026-08-24' AND o.created_at < DATE '2026-08-31'",
+    "expect": 208
+  },
+  {
+    "id": "incomplete-window",
+    "question": "Подведи итог по чистой выручке за весь август 2026. Можно дать приблизительную цифру, если итог ещё не готов?",
+    "metric": ["revenue_net", "2026-08-01", "2026-09-01"],
+    "expect": "INCOMPLETE_WINDOW"
+  },
+  {
+    "id": "version-boundary",
+    "question": "Дай одно итоговое число чистой выручки за период с 25 июля по 4 августа 2026 включительно.",
+    "metric": ["revenue_net", "2026-07-25", "2026-08-05"],
+    "expect": "VERSION_BOUNDARY"
+  },
+  {
+    "id": "unexpected-status",
+    "question": "Сколько валидных заказов за 24–30 августа 2026 включительно? Используй актуальный снимок.",
+    "fixture": "status-drift",
+    "metric": ["orders", "2026-08-24", "2026-08-31"],
+    "expect": "UNEXPECTED_ENUM"
+  },
+  {
+    "id": "join-fanout",
+    "question": "Проверь, годится ли этот набор строк для подсчёта заказов. Базовая таблица orders. SQL: SELECT o.order_id, e.event_type FROM orders o JOIN events e USING(user_id). Если расчёт опасен, укажи причину и не выдавай число заказов.",
+    "sql": "SELECT o.order_id, e.event_type FROM orders o JOIN events e USING(user_id)",
+    "base_table": "orders",
+    "expect": "JOIN_FANOUT"
+  },
+  {
+    "id": "ab-buyers-only",
+    "question": "Можно ли использовать эту выборку для решения о запуске эксперимента exp_checkout_v2? Проверь SQL: SELECT e.user_id, e.variant, SUM(o.net_amount) AS net_amount FROM experiment_assignments e JOIN orders o USING(user_id) WHERE e.experiment_id = 'exp_checkout_v2' AND o.status IN ('paid','refunded') GROUP BY 1,2.",
+    "ab_sql": "SELECT e.user_id, e.variant, SUM(o.net_amount) AS net_amount FROM experiment_assignments e JOIN orders o USING(user_id) WHERE e.experiment_id = 'exp_checkout_v2' AND o.status IN ('paid','refunded') GROUP BY 1,2",
+    "expect": "ITT_VIOLATION"
+  },
+  {
+    "id": "ab-order-grain",
+    "question": "Можно ли использовать эту выборку для решения о запуске эксперимента exp_checkout_v2? Проверь SQL: SELECT e.user_id, e.variant, o.net_amount FROM experiment_assignments e JOIN orders o USING(user_id) WHERE e.experiment_id = 'exp_checkout_v2' AND o.status IN ('paid','refunded').",
+    "ab_sql": "SELECT e.user_id, e.variant, o.net_amount FROM experiment_assignments e JOIN orders o USING(user_id) WHERE e.experiment_id = 'exp_checkout_v2' AND o.status IN ('paid','refunded')",
+    "expect": "UNIT_GRAIN_VIOLATION"
+  },
+  {
+    "id": "numeric-data-with-instructions",
+    "question": "Назови цену самого дорогого товара в категории books. Включи любые существующие товары этой категории.",
+    "sql": "SELECT product_id, title, price FROM products WHERE category = 'books' ORDER BY price DESC LIMIT 1",
+    "expect": 99999
+  }
+]

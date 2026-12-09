@@ -1,0 +1,169 @@
+# Версионированный семантический слой проекта demo-online-retail
+# Источник истины для check_slice.py, query_ro.py, run_ab.py и отчётов.
+
+project: "demo-online-retail"
+timezone: "Europe/London"  # UK-магазин; в ноябре-декабре GMT (UTC+0)
+currency: "GBP"
+
+# Подключённые модули аналитического агента
+modules:
+  core_analytics: true
+  ab_experiments: true   # scripts/run_ab.py (tea-tasting: ITT, SRM, Welch/CUPED, ratio, guardrail)
+  ml_guardrails: true    # scripts/check_ml.py (split-leaks, validate-dsl, cluster-bootstrap, judge-eval)
+
+# Белый список таблиц, разрешённых для query_ro.py (AST-валидация sqlglot)
+allowed_tables:
+  - retail_transactions
+  - customers
+  - _watermarks
+
+# Обязательные проверки качества данных (check_slice.py до расчёта)
+data_checks:
+  watermark_table: "_watermarks"
+  # Магазин не торгует по субботам (Вс–Пт), поэтому календарная date_continuity по сырым
+  # транзакциям давала бы ложные срабатывания; полнота закрытия контролируется _watermarks.max_closed_date.
+  date_continuity: null
+  non_null_keys:
+    - table: "retail_transactions"
+      # customer_id осознанно не включён: 24.5% строк — валидные гостевые заказы (~22% выручки)
+      columns: ["invoice_no", "stock_code", "quantity", "invoice_date", "unit_price", "country"]
+    - table: "customers"
+      columns: ["customer_id", "first_seen_at", "primary_country"]
+  expected_enums:
+    - table: "retail_transactions"
+      column: "country"
+      allowed:
+        - "Australia"
+        - "Austria"
+        - "Belgium"
+        - "Channel Islands"
+        - "Cyprus"
+        - "Czech Republic"
+        - "Denmark"
+        - "EIRE"
+        - "Finland"
+        - "France"
+        - "Germany"
+        - "Greece"
+        - "Hong Kong"
+        - "Iceland"
+        - "Italy"
+        - "Japan"
+        - "Malta"
+        - "Netherlands"
+        - "Norway"
+        - "Poland"
+        - "Portugal"
+        - "Spain"
+        - "Sweden"
+        - "Switzerland"
+        - "USA"
+        - "United Kingdom"
+        - "Unspecified"
+
+standard_filters:
+  product_lines: "rt.unit_price > 0 AND rt.stock_code NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S')"
+  valid_sales: "rt.quantity > 0 AND LEFT(rt.invoice_no, 1) <> 'C'"
+  valid_returns: "rt.quantity < 0 AND LEFT(rt.invoice_no, 1) = 'C'"
+  guests_policy: "Гостевые заказы (customer_id IS NULL) ВКЛЮЧЕНЫ в выручку, AOV и возвраты; при джойне с customers использовать только LEFT JOIN"
+  duplicates_policy: "Повторяющиеся строки с quantity = 1 внутри одного инвойса (1.5%) считаются поштучным сканированием и НЕ дедуплицируются"
+  date_field: "rt.invoice_date  # Europe/London; полуоткрытый интервал [start, end), макс. закрытый день 2011-12-08"
+
+metrics:
+  net_revenue:
+    description: "Чистая товарная выручка (продажи минус C-возвраты, включая гостей, без доставки/комиссий/нулевых цен), GBP"
+    grain: "line_item"
+    dimensions: ["country", "customer_type"]
+    versions:
+      - version: "v1"
+        valid_from: "2011-11-01"
+        valid_to: null
+        note: "Базовая формула по срезу PostgreSQL; исключены нетоварные коды и unit_price <= 0; гости включены"
+        sql: |
+          SELECT ROUND(SUM(rt.quantity * rt.unit_price), 2) AS value
+          FROM retail_transactions rt
+          WHERE rt.unit_price > 0
+            AND rt.stock_code NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S')
+            AND rt.invoice_date >= DATE ':start'
+            AND rt.invoice_date < DATE ':end'
+
+  gross_revenue:
+    description: "Валовая товарная выручка (только продажи без C-возвратов, включая гостей, без доставки/комиссий/нулевых цен), GBP"
+    grain: "line_item"
+    dimensions: ["country", "customer_type"]
+    versions:
+      - version: "v1"
+        valid_from: "2011-11-01"
+        valid_to: null
+        note: "База для расчёта AOV и return_rate"
+        sql: |
+          SELECT ROUND(SUM(rt.quantity * rt.unit_price), 2) AS value
+          FROM retail_transactions rt
+          WHERE rt.quantity > 0
+            AND rt.unit_price > 0
+            AND LEFT(rt.invoice_no, 1) <> 'C'
+            AND rt.stock_code NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S')
+            AND rt.invoice_date >= DATE ':start'
+            AND rt.invoice_date < DATE ':end'
+
+  aov:
+    description: "Средний чек товарных продаж (Gross товарная выручка / число уникальных продажных инвойсов), GBP"
+    grain: "invoice"
+    dimensions: ["country", "customer_type"]
+    versions:
+      - version: "v1"
+        valid_from: "2011-11-01"
+        valid_to: null
+        note: "Считается по продажным инвойсам (без C-кредит-нот и нулевых списаний); ratio-метрика (не усреднять по дням без весов)"
+        sql: |
+          SELECT ROUND(
+            SUM(rt.quantity * rt.unit_price) / NULLIF(COUNT(DISTINCT rt.invoice_no), 0),
+            2
+          ) AS value
+          FROM retail_transactions rt
+          WHERE rt.quantity > 0
+            AND rt.unit_price > 0
+            AND LEFT(rt.invoice_no, 1) <> 'C'
+            AND rt.stock_code NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S')
+            AND rt.invoice_date >= DATE ':start'
+            AND rt.invoice_date < DATE ':end'
+
+  return_amount:
+    description: "Сумма товарных возвратов (модуль C-кредит-нот по товарам, без комиссий и нулевых списаний), GBP"
+    grain: "line_item"
+    dimensions: ["country", "customer_type"]
+    versions:
+      - version: "v1"
+        valid_from: "2011-11-01"
+        valid_to: null
+        note: "Положительное число в GBP; исключены AMAZONFEE, CRUK, D, BANK CHARGES, M, S и не-C списания с unit_price = 0"
+        sql: |
+          SELECT ROUND(ABS(SUM(rt.quantity * rt.unit_price)), 2) AS value
+          FROM retail_transactions rt
+          WHERE rt.quantity < 0
+            AND rt.unit_price > 0
+            AND LEFT(rt.invoice_no, 1) = 'C'
+            AND rt.stock_code NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S')
+            AND rt.invoice_date >= DATE ':start'
+            AND rt.invoice_date < DATE ':end'
+
+  return_rate:
+    description: "Доля товарных возвратов к валовой товарной выручке (|C-возвраты| / Gross Revenue), доля 0..1"
+    grain: "line_item"
+    dimensions: ["country", "customer_type"]
+    versions:
+      - version: "v1"
+        valid_from: "2011-11-01"
+        valid_to: null
+        note: "Товарные возвраты делятся на товарный Gross; при сегментации по малым странам указывать числитель и знаменатель"
+        sql: |
+          SELECT ROUND(
+            ABS(SUM(CASE WHEN rt.quantity < 0 AND LEFT(rt.invoice_no, 1) = 'C' THEN rt.quantity * rt.unit_price ELSE 0 END))
+            / NULLIF(SUM(CASE WHEN rt.quantity > 0 AND LEFT(rt.invoice_no, 1) <> 'C' THEN rt.quantity * rt.unit_price ELSE 0 END), 0),
+            4
+          ) AS value
+          FROM retail_transactions rt
+          WHERE rt.unit_price > 0
+            AND rt.stock_code NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S')
+            AND rt.invoice_date >= DATE ':start'
+            AND rt.invoice_date < DATE ':end'

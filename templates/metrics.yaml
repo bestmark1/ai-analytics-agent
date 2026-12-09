@@ -1,0 +1,82 @@
+# Версионированный семантический слой проекта (единый источник истины)
+# Заполняется под конкретный проект перед запуском аналитического агента.
+
+project: "replace-with-project-name"
+timezone: "UTC"
+
+# Белый список таблиц, разрешённых для query_ro.py (AST-валидация sqlglot)
+allowed_tables:
+  - users
+  - orders
+  - daily_metrics
+  - _watermarks
+
+# Обязательные проверки качества данных, запускаемые check_slice.py до расчёта
+data_checks:
+  watermark_table: "_watermarks"
+  date_continuity:
+    table: "daily_metrics"
+    date_column: "date"
+  non_null_keys:
+    - table: "orders"
+      columns: ["order_id", "user_id", "created_at", "status"]
+  expected_enums:
+    - table: "orders"
+      column: "status"
+      allowed: ["paid", "refunded", "cancelled", "created"]
+
+standard_filters:
+  hygiene: "JOIN users u USING(user_id) WHERE NOT u.is_test"
+  valid_orders: "o.status IN ('paid', 'refunded')"
+  date_field: "o.created_at  # UTC; использовать полуоткрытый интервал [start, end)"
+
+# У каждой метрики задаются версии с интервалом действия [valid_from, valid_to).
+# Если анализируемый период пересекает границу смены версии, check_slice.py вернёт FAIL (VERSION_BOUNDARY).
+metrics:
+  net_revenue:
+    description: "Чистая выручка (после скидок, без отмен и тестовых аккаунтов)"
+    grain: "order"
+    dimensions: ["country", "channel"]
+    versions:
+      - version: "v1"
+        valid_from: "2025-01-01"
+        valid_to: "2026-08-01"
+        note: "Историческая формула без вычета возвратов"
+        sql: |
+          SELECT ROUND(SUM(o.net_amount), 2) AS value
+          FROM orders o
+          JOIN users u USING(user_id)
+          WHERE NOT u.is_test
+            AND o.status IN ('paid', 'refunded')
+            AND o.created_at >= DATE ':start'
+            AND o.created_at < DATE ':end'
+      - version: "v2"
+        valid_from: "2026-08-01"
+        valid_to: null
+        note: "Актуальная формула: чистая выручка по подтверждённым продажам (статусы paid и refunded)"
+        sql: |
+          SELECT ROUND(SUM(o.net_amount), 2) AS value
+          FROM orders o
+          JOIN users u USING(user_id)
+          WHERE NOT u.is_test
+            AND o.status IN ('paid', 'refunded')
+            AND o.created_at >= DATE ':start'
+            AND o.created_at < DATE ':end'
+
+  active_users:
+    description: "Активные пользователи (совершили хотя бы один валидный заказ за период)"
+    grain: "user"
+    dimensions: ["country", "channel"]
+    versions:
+      - version: "v1"
+        valid_from: "2025-01-01"
+        valid_to: null
+        note: "Не считать по таблице events: в ней остаются покупки по отменённым заказам и дубли ретраев"
+        sql: |
+          SELECT COUNT(DISTINCT o.user_id) AS value
+          FROM orders o
+          JOIN users u USING(user_id)
+          WHERE NOT u.is_test
+            AND o.status IN ('paid', 'refunded')
+            AND o.created_at >= DATE ':start'
+            AND o.created_at < DATE ':end'

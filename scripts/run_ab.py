@@ -1,0 +1,414 @@
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["duckdb>=1.2", "pandas>=2.2", "numpy>=2.0", "scipy>=1.14", "tea-tasting>=1.5", "sqlglot>=26.0", "pyyaml>=6.0"]
+# ///
+"""Deterministic A/B experiment evaluator powered by e10v/tea-tasting (Lesson 3 protocol).
+
+Enforces core Lesson 3 invariants in code before reporting any effect:
+  1. Unit-of-analysis / ITT check: verifies unique unit_id (blocks duplicate rows / order-level t-tests)
+     and optionally compares against the full assignment registry table to block post-treatment filtering
+     (e.g. dropping non-buyers / orders > 0).
+  2. SRM (Sample Ratio Mismatch) check via tea-tasting SampleRatio with strict alpha (default 0.001).
+  3. Welch t-test (and optional CUPED covariance adjustment) via tea-tasting Mean.
+  4. Optional delta-method ratio metric via tea-tasting Ratio.
+  5. Intersection-union launch decision:
+       - benefit_passed: two-sided 95% CI lower bound > business_floor
+       - safety_passed (optional): one-sided 95% upper bound of guardrail diff < guardrail_limit
+     Both must pass simultaneously. LLM only narrates the frozen JSON result.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import duckdb
+import numpy as np
+import pandas as pd
+from scipy import stats
+import tea_tasting as tt
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import query_ro  # noqa: E402
+
+
+def _wilson_bounds(k: float, n: int, z: float) -> tuple[float, float]:
+    """Wilson score interval for a binomial proportion p = k / n."""
+    p = k / n
+    denom = 1.0 + (z * z) / n
+    center = (p + (z * z) / (2.0 * n)) / denom
+    margin = (z / denom) * float(np.sqrt((p * (1.0 - p)) / n + (z * z) / (4.0 * n * n)))
+    return max(0.0, center - margin), min(1.0, center + margin)
+
+
+def _guardrail_upper_bound(g_ctrl: pd.Series, g_treat: pd.Series) -> tuple[float, str, str | None]:
+    """Return (one_sided_95_upper, method, failure_reason_if_unverifiable)."""
+    z = float(stats.norm.ppf(0.95))
+    n_c, n_t = len(g_ctrl), len(g_treat)
+    ctrl_vals = set(g_ctrl.unique().tolist())
+    treat_vals = set(g_treat.unique().tolist())
+    is_binary = (ctrl_vals | treat_vals) <= {0.0, 1.0}
+
+    if is_binary:
+        p_c = float(g_ctrl.mean())
+        p_t = float(g_treat.mean())
+        l_c, _ = _wilson_bounds(float(g_ctrl.sum()), n_c, z)
+        _, u_t = _wilson_bounds(float(g_treat.sum()), n_t, z)
+        upper = float((p_t - p_c) + np.sqrt((u_t - p_t) ** 2 + (p_c - l_c) ** 2))
+        return upper, "Newcombe-Wilson (one-sided 95%)", None
+
+    var_c = float(g_ctrl.var(ddof=1))
+    var_t = float(g_treat.var(ddof=1))
+    g_diff = float(g_treat.mean() - g_ctrl.mean())
+    if var_c == 0.0 and var_t == 0.0:
+        if n_c < 30 or n_t < 30:
+            return g_diff, "Welch (zero variance)", (
+                f"Guardrail has zero variance in small samples (control={n_c}, treatment={n_t}); cannot certify safety."
+            )
+        return g_diff, "Welch (zero variance, n>=30)", None
+
+    se_sq = var_t / n_t + var_c / n_c
+    g_se = float(np.sqrt(se_sq))
+    num = se_sq ** 2
+    den = ((var_t / n_t) ** 2) / (n_t - 1) + ((var_c / n_c) ** 2) / (n_c - 1)
+    df_w = num / den if den > 0 else float(n_c + n_t - 2)
+    t_crit = float(stats.t.ppf(0.95, df_w))
+    return float(g_diff + t_crit * g_se), "Welch t (one-sided 95%)", None
+
+
+def evaluate_ab(
+    df: pd.DataFrame,
+    unit_col: str,
+    variant_col: str,
+    control: str,
+    treatment: str,
+    primary_metric: str,
+    business_floor: float = 0.0,
+    covariate: str | None = None,
+    ratio_num: str | None = None,
+    ratio_den: str | None = None,
+    guardrail_col: str | None = None,
+    guardrail_limit: float | None = None,
+    expected_ratio: tuple[float, float] = (0.5, 0.5),
+    srm_alpha: float = 0.001,
+    expected_units: set | None = None,
+    expected_assignments: dict | None = None,
+) -> dict:
+    # 1. Contract & ITT checks
+    if (guardrail_col is None) != (guardrail_limit is None):
+        return {
+            "status": "FAIL",
+            "code": "INCOMPLETE_GUARDRAIL_SPEC",
+            "detail": "Provide both guardrail_col and guardrail_limit together (cannot evaluate safety with only one).",
+        }
+
+    required_cols = [unit_col, variant_col, primary_metric]
+    if guardrail_col is not None:
+        required_cols.append(guardrail_col)
+    for col in required_cols:
+        if col not in df.columns:
+            return {
+                "status": "FAIL",
+                "code": "MISSING_COLUMN",
+                "detail": (
+                    f"Column '{col}' not found in dataset. "
+                    "Use run_ab only for A/B experiment queries; for non-A/B SQL or JOIN audits use query_ro."
+                ),
+            }
+
+    if df[unit_col].isna().any():
+        return {"status": "FAIL", "code": "NULL_UNIT_ID", "detail": f"'{unit_col}' contains NULL values."}
+
+    if df[unit_col].nunique() != len(df):
+        return {
+            "status": "FAIL",
+            "code": "UNIT_GRAIN_VIOLATION",
+            "detail": (
+                f"Expected 1 row per '{unit_col}' (row_grain == unit_of_randomization), "
+                f"got {len(df)} rows for {df[unit_col].nunique()} unique units. "
+                "Aggregate orders/events to unit level before running A/B."
+            ),
+        }
+
+    if df[variant_col].isna().any():
+        return {
+            "status": "FAIL",
+            "code": "UNEXPECTED_VARIANT",
+            "detail": f"'{variant_col}' contains {int(df[variant_col].isna().sum())} NULL value(s).",
+        }
+    unexpected_variants = sorted(set(df[variant_col].tolist()) - {control, treatment})
+    if unexpected_variants:
+        return {
+            "status": "FAIL",
+            "code": "UNEXPECTED_VARIANT",
+            "detail": (
+                f"'{variant_col}' contains unexpected variant(s) {unexpected_variants} "
+                f"(expected only {[control, treatment]}). Do not drop variants silently before SRM."
+            ),
+        }
+
+    itt_verified = False
+    if expected_assignments is not None:
+        itt_verified = True
+        observed_map = dict(zip(df[unit_col].tolist(), df[variant_col].tolist()))
+        expected_keys = set(expected_assignments.keys())
+        observed_keys = set(observed_map.keys())
+        missing_units = len(expected_keys - observed_keys)
+        extra_units = len(observed_keys - expected_keys)
+        mismatched = sum(
+            1 for uid in (expected_keys & observed_keys)
+            if observed_map[uid] != expected_assignments[uid]
+        )
+        if missing_units > 0 or extra_units > 0 or mismatched > 0:
+            return {
+                "status": "FAIL",
+                "code": "ITT_VIOLATION",
+                "detail": (
+                    f"ITT mismatch vs assignment registry: missing={missing_units}, extra={extra_units}, "
+                    f"variant_mismatch={mismatched} (registry has {len(expected_keys)} assigned units). "
+                    "Keep exact assigned population and variants via LEFT JOIN."
+                ),
+            }
+    elif expected_units is not None:
+        itt_verified = True
+        observed_units = set(df[unit_col].tolist())
+        missing_units = len(expected_units - observed_units)
+        extra_units = len(observed_units - expected_units)
+        if missing_units > 0 or extra_units > 0:
+            return {
+                "status": "FAIL",
+                "code": "ITT_VIOLATION",
+                "detail": (
+                    f"ITT mismatch vs expected units: missing={missing_units}, extra={extra_units} "
+                    f"(expected {len(expected_units)} assigned units; possible post-treatment filter or wrong population). "
+                    "Keep confirmed zeros via LEFT JOIN."
+                ),
+            }
+
+    work = df.copy()
+    n_ctrl = int((work[variant_col] == control).sum())
+    n_treat = int((work[variant_col] == treatment).sum())
+    if n_ctrl < 2 or n_treat < 2:
+        return {"status": "FAIL", "code": "INSUFFICIENT_SAMPLE", "detail": f"Too few units: {control}={n_ctrl}, {treatment}={n_treat}."}
+
+    # 2. Configure tea-tasting experiment
+    metrics_spec: dict = {
+        "srm": tt.SampleRatio({control: expected_ratio[0], treatment: expected_ratio[1]}),
+        "primary_raw": tt.Mean(primary_metric),
+    }
+    if covariate:
+        metrics_spec["primary_cuped"] = tt.Mean(primary_metric, covariate)
+    if ratio_num and ratio_den:
+        metrics_spec["ratio_delta"] = tt.RatioOfMeans(ratio_num, ratio_den)
+
+    exp = tt.Experiment(metrics_spec, variant=variant_col)
+    tt_res = exp.analyze(work, control=control)
+    res_df = tt_res.to_pandas().set_index("metric")
+
+    srm_p = float(res_df.loc["srm", "pvalue"])
+    srm_failed = srm_p < srm_alpha
+
+    primary_key = "primary_cuped" if covariate else "primary_raw"
+    row_p = res_df.loc[primary_key]
+    delta = float(row_p["effect_size"])
+    ci_lo = float(row_p["effect_size_ci_lower"])
+    ci_hi = float(row_p["effect_size_ci_upper"])
+    pval = float(row_p["pvalue"])
+    benefit_passed = bool(ci_lo > business_floor)
+
+    out: dict = {
+        "status": "SRM_INVESTIGATE" if srm_failed else "OK",
+        "itt_verified": itt_verified,
+        "units": {control: n_ctrl, treatment: n_treat, "total": n_ctrl + n_treat},
+        "srm": {"pvalue": round(srm_p, 6), "threshold": srm_alpha, "passed": not srm_failed},
+        "primary": {
+            "metric": primary_metric,
+            "method": "Welch + CUPED (tea-tasting)" if covariate else "Welch (tea-tasting)",
+            "covariate": covariate,
+            "control_mean": round(float(row_p["control"]), 6),
+            "treatment_mean": round(float(row_p["treatment"]), 6),
+            "abs_effect": round(delta, 6),
+            "ci95_lower": round(ci_lo, 6),
+            "ci95_upper": round(ci_hi, 6),
+            "pvalue": round(pval, 6),
+            "business_floor": business_floor,
+            "benefit_passed": benefit_passed,
+        },
+        "guardrail": None,
+        "ratio_diagnostic": None,
+    }
+
+    if covariate:
+        raw_row = res_df.loc["primary_raw"]
+        out["primary_without_cuped"] = {
+            "abs_effect": round(float(raw_row["effect_size"]), 6),
+            "ci95_lower": round(float(raw_row["effect_size_ci_lower"]), 6),
+            "ci95_upper": round(float(raw_row["effect_size_ci_upper"]), 6),
+            "pvalue": round(float(raw_row["pvalue"]), 6),
+        }
+
+    if ratio_num and ratio_den:
+        r_row = res_df.loc["ratio_delta"]
+        out["ratio_diagnostic"] = {
+            "numerator": ratio_num,
+            "denominator": ratio_den,
+            "control_ratio": round(float(r_row["control"]), 6),
+            "treatment_ratio": round(float(r_row["treatment"]), 6),
+            "abs_effect": round(float(r_row["effect_size"]), 6),
+            "ci95_lower": round(float(r_row["effect_size_ci_lower"]), 6),
+            "ci95_upper": round(float(r_row["effect_size_ci_upper"]), 6),
+            "pvalue": round(float(r_row["pvalue"]), 6),
+        }
+
+    safety_passed: bool | None = None
+    guardrail_checked = False
+    launch_blocked_reason: str | None = None
+    if guardrail_col is not None and guardrail_limit is not None:
+        g_ctrl = work.loc[work[variant_col] == control, guardrail_col].astype(float)
+        g_treat = work.loc[work[variant_col] == treatment, guardrail_col].astype(float)
+        nan_ctrl = int(g_ctrl.isna().sum())
+        nan_treat = int(g_treat.isna().sum())
+        if nan_ctrl > 0 or nan_treat > 0:
+            return {
+                "status": "FAIL",
+                "code": "GUARDRAIL_MISSING_VALUES",
+                "detail": (
+                    f"Guardrail '{guardrail_col}' contains NaN values "
+                    f"(control={nan_ctrl}, treatment={nan_treat}). Impute/verify missing guardrail coverage before launch decision."
+                ),
+            }
+        guardrail_checked = True
+        g_diff = float(g_treat.mean() - g_ctrl.mean())
+        g_upper95, g_method, unverifiable_reason = _guardrail_upper_bound(g_ctrl, g_treat)
+        if unverifiable_reason is not None:
+            safety_passed = False
+            launch_blocked_reason = unverifiable_reason
+        else:
+            safety_passed = bool(g_upper95 < guardrail_limit)
+        out["guardrail"] = {
+            "metric": guardrail_col,
+            "method": g_method,
+            "control_mean": round(float(g_ctrl.mean()), 6),
+            "treatment_mean": round(float(g_treat.mean()), 6),
+            "abs_diff": round(g_diff, 6),
+            "one_sided_95_upper": round(g_upper95, 6),
+            "limit": guardrail_limit,
+            "safety_passed": safety_passed,
+            "unverifiable_reason": unverifiable_reason,
+        }
+    else:
+        launch_blocked_reason = "GUARDRAIL_NOT_CHECKED"
+
+    out["decision"] = {
+        "launch": bool((not srm_failed) and benefit_passed and (safety_passed is True)),
+        "srm_passed": not srm_failed,
+        "benefit_passed": benefit_passed,
+        "guardrail_checked": guardrail_checked,
+        "safety_passed": safety_passed,
+        "itt_verified": itt_verified,
+        "blocked_reason": launch_blocked_reason if not ((not srm_failed) and benefit_passed and (safety_passed is True)) else None,
+    }
+    return out
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Deterministic A/B evaluation with ITT, SRM, CUPED and two launch gates.")
+    parser.add_argument("--csv", type=Path, default=None, help="CSV file with 1 row per randomization unit")
+    parser.add_argument("--db", type=Path, default=None, help="DuckDB database path (used with --sql and --metrics)")
+    parser.add_argument("--metrics", type=Path, default=None, help="metrics.yaml (for allowed_tables AST check)")
+    parser.add_argument("--sql", default=None, help="Read-only SELECT returning 1 row per randomization unit")
+    parser.add_argument("--unit-col", default="user_id")
+    parser.add_argument("--variant-col", default="variant")
+    parser.add_argument("--control", default="A")
+    parser.add_argument("--treatment", default="B")
+    parser.add_argument("--primary-metric", required=True)
+    parser.add_argument("--business-floor", type=float, default=0.0)
+    parser.add_argument("--covariate", default=None)
+    parser.add_argument("--ratio-num", default=None)
+    parser.add_argument("--ratio-den", default=None)
+    parser.add_argument("--guardrail-col", default=None)
+    parser.add_argument("--guardrail-limit", type=float, default=None)
+    parser.add_argument("--expected-ratio", default="0.5,0.5")
+    parser.add_argument("--srm-alpha", type=float, default=0.001)
+    parser.add_argument("--itt-registry-table", default=None, help="Optional assignment table in DuckDB to enforce full ITT")
+    parser.add_argument("--itt-experiment-id", default=None, help="Optional experiment_id filter in assignment table")
+    args = parser.parse_args()
+
+    expected_assignments: dict | None = None
+    if args.csv:
+        if args.itt_registry_table or args.itt_experiment_id:
+            print(json.dumps({
+                "status": "FAIL",
+                "code": "INVALID_ARGS",
+                "detail": "--itt-registry-table / --itt-experiment-id require --db (not supported with --csv).",
+            }, ensure_ascii=False, indent=2))
+            return 2
+        df = pd.read_csv(args.csv)
+    elif args.db and args.sql and args.metrics:
+        cfg = yaml.safe_load(args.metrics.read_text(encoding="utf-8"))
+        allowed = set(cfg.get("allowed_tables", []))
+        ok, reason, _ = query_ro.validate_sql_ast(args.sql, allowed)
+        if not ok:
+            print(json.dumps({"status": "BLOCKED", "reason": reason}, ensure_ascii=False, indent=2))
+            return 2
+        con = duckdb.connect(str(args.db), read_only=True, config={"enable_external_access": False})
+        try:
+            df = con.execute(args.sql).df()
+            if args.itt_registry_table:
+                if args.itt_registry_table not in allowed:
+                    print(json.dumps({"status": "BLOCKED", "reason": f"Registry table '{args.itt_registry_table}' not in allowed_tables"}, ensure_ascii=False))
+                    return 2
+                for ident in (args.itt_registry_table, args.unit_col, args.variant_col):
+                    if not query_ro.IDENT_RE.fullmatch(ident):
+                        print(json.dumps({"status": "BLOCKED", "reason": f"Unsafe SQL identifier: {ident!r}"}, ensure_ascii=False))
+                        return 2
+                if args.itt_experiment_id:
+                    rows = con.execute(
+                        f'SELECT "{args.unit_col}", "{args.variant_col}" FROM "{args.itt_registry_table}" WHERE experiment_id = ?',
+                        [args.itt_experiment_id],
+                    ).fetchall()
+                else:
+                    rows = con.execute(
+                        f'SELECT "{args.unit_col}", "{args.variant_col}" FROM "{args.itt_registry_table}"'
+                    ).fetchall()
+                expected_assignments = {}
+                for uid, var in rows:
+                    if uid in expected_assignments and expected_assignments[uid] != var:
+                        print(json.dumps({
+                            "status": "FAIL",
+                            "code": "REGISTRY_CONFLICT",
+                            "detail": f"Registry table '{args.itt_registry_table}' assigns conflicting variants to {args.unit_col}={uid!r}.",
+                        }, ensure_ascii=False, indent=2))
+                        return 2
+                    expected_assignments[uid] = var
+        finally:
+            con.close()
+    else:
+        print(json.dumps({"status": "ERROR", "reason": "Provide --csv OR (--db + --metrics + --sql)."}, ensure_ascii=False))
+        return 2
+
+    r_ctrl, r_treat = map(float, args.expected_ratio.split(","))
+    result = evaluate_ab(
+        df=df,
+        unit_col=args.unit_col,
+        variant_col=args.variant_col,
+        control=args.control,
+        treatment=args.treatment,
+        primary_metric=args.primary_metric,
+        business_floor=args.business_floor,
+        covariate=args.covariate,
+        ratio_num=args.ratio_num,
+        ratio_den=args.ratio_den,
+        guardrail_col=args.guardrail_col,
+        guardrail_limit=args.guardrail_limit,
+        expected_ratio=(r_ctrl, r_treat),
+        srm_alpha=args.srm_alpha,
+        expected_assignments=expected_assignments,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result["status"] == "OK" else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

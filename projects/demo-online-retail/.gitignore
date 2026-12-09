@@ -1,0 +1,5 @@
+# Секреты подключения к БД — никогда не коммитить
+.env.analytics
+analytics/.env.analytics
+*.duckdb
+*.duckdb.wal

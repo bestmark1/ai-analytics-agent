@@ -1,0 +1,164 @@
+# Версионированный семантический слой годовой выгрузки demo-online-retail (Online Retail.xlsx)
+# Используется для YoY-анализа и годовой сезонности на snapshot_annual.duckdb;
+# не затрагивает оперативный PostgreSQL-контракт analytics/metrics.yaml.
+
+project: "demo-online-retail-annual"
+timezone: "Europe/London"
+currency: "GBP"
+
+allowed_tables:
+  - online_retail
+  - _watermarks
+
+data_checks:
+  watermark_table: "_watermarks"
+  # Магазин не торгует по субботам и закрывается на рождественские праздники (24–31 дек 2010)
+  date_continuity: null
+  non_null_keys:
+    - table: "online_retail"
+      # CustomerID осознанно не включён: 24.9% строк — гостевые/сводные заказы
+      columns: ["InvoiceNo", "StockCode", "Quantity", "InvoiceDate", "UnitPrice", "Country"]
+  expected_enums:
+    - table: "online_retail"
+      column: "Country"
+      allowed:
+        - "Australia"
+        - "Austria"
+        - "Bahrain"
+        - "Belgium"
+        - "Brazil"
+        - "Canada"
+        - "Channel Islands"
+        - "Cyprus"
+        - "Czech Republic"
+        - "Denmark"
+        - "EIRE"
+        - "European Community"
+        - "Finland"
+        - "France"
+        - "Germany"
+        - "Greece"
+        - "Hong Kong"
+        - "Iceland"
+        - "Israel"
+        - "Italy"
+        - "Japan"
+        - "Lebanon"
+        - "Lithuania"
+        - "Malta"
+        - "Netherlands"
+        - "Norway"
+        - "Poland"
+        - "Portugal"
+        - "RSA"
+        - "Saudi Arabia"
+        - "Singapore"
+        - "Spain"
+        - "Sweden"
+        - "Switzerland"
+        - "USA"
+        - "United Arab Emirates"
+        - "United Kingdom"
+        - "Unspecified"
+
+standard_filters:
+  product_lines: "r.UnitPrice > 0 AND UPPER(CAST(r.StockCode AS VARCHAR)) NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S', 'B', 'PADS')"
+  valid_sales: "r.Quantity > 0 AND LEFT(CAST(r.InvoiceNo AS VARCHAR), 1) <> 'C'"
+  valid_returns: "r.Quantity < 0 AND LEFT(CAST(r.InvoiceNo AS VARCHAR), 1) = 'C'"
+  guests_policy: "Гостевые заказы (CustomerID IS NULL) включены; для чистого среднего чека контролировать отдельно aov_registered"
+  date_field: "r.InvoiceDate  # Europe/London; полуоткрытый интервал [start, end), max_closed_date = 2011-12-08"
+
+metrics:
+  net_revenue:
+    description: "Чистая товарная выручка (годовая выгрузка Excel, совпадает с PG v1 до пенни), GBP"
+    grain: "line_item"
+    dimensions: ["Country", "customer_type"]
+    versions:
+      - version: "v1"
+        valid_from: "2010-12-01"
+        valid_to: null
+        note: "Исключены UnitPrice <= 0 (вкл. 2 строки Adjust bad debt) и нетоварные StockCode (вкл. B, m, PADS)"
+        sql: |
+          SELECT ROUND(SUM(r.Quantity * r.UnitPrice), 2) AS value
+          FROM online_retail r
+          WHERE r.UnitPrice > 0
+            AND UPPER(CAST(r.StockCode AS VARCHAR)) NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S', 'B', 'PADS')
+            AND r.InvoiceDate >= DATE ':start'
+            AND r.InvoiceDate < DATE ':end'
+
+  gross_revenue:
+    description: "Валовая товарная выручка (только продажи без C-возвратов), GBP"
+    grain: "line_item"
+    dimensions: ["Country", "customer_type"]
+    versions:
+      - version: "v1"
+        valid_from: "2010-12-01"
+        valid_to: null
+        sql: |
+          SELECT ROUND(SUM(r.Quantity * r.UnitPrice), 2) AS value
+          FROM online_retail r
+          WHERE r.Quantity > 0
+            AND r.UnitPrice > 0
+            AND LEFT(CAST(r.InvoiceNo AS VARCHAR), 1) <> 'C'
+            AND UPPER(CAST(r.StockCode AS VARCHAR)) NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S', 'B', 'PADS')
+            AND r.InvoiceDate >= DATE ':start'
+            AND r.InvoiceDate < DATE ':end'
+
+  aov:
+    description: "Средний чек товарных продаж (Gross / число продажных инвойсов), GBP"
+    grain: "invoice"
+    dimensions: ["Country", "customer_type"]
+    versions:
+      - version: "v1"
+        valid_from: "2010-12-01"
+        valid_to: null
+        sql: |
+          SELECT ROUND(
+            SUM(r.Quantity * r.UnitPrice) / NULLIF(COUNT(DISTINCT r.InvoiceNo), 0),
+            2
+          ) AS value
+          FROM online_retail r
+          WHERE r.Quantity > 0
+            AND r.UnitPrice > 0
+            AND LEFT(CAST(r.InvoiceNo AS VARCHAR), 1) <> 'C'
+            AND UPPER(CAST(r.StockCode AS VARCHAR)) NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S', 'B', 'PADS')
+            AND r.InvoiceDate >= DATE ':start'
+            AND r.InvoiceDate < DATE ':end'
+
+  return_amount:
+    description: "Сумма товарных C-возвратов (модуль), GBP"
+    grain: "line_item"
+    dimensions: ["Country", "customer_type"]
+    versions:
+      - version: "v1"
+        valid_from: "2010-12-01"
+        valid_to: null
+        sql: |
+          SELECT ROUND(ABS(SUM(r.Quantity * r.UnitPrice)), 2) AS value
+          FROM online_retail r
+          WHERE r.Quantity < 0
+            AND r.UnitPrice > 0
+            AND LEFT(CAST(r.InvoiceNo AS VARCHAR), 1) = 'C'
+            AND UPPER(CAST(r.StockCode AS VARCHAR)) NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S', 'B', 'PADS')
+            AND r.InvoiceDate >= DATE ':start'
+            AND r.InvoiceDate < DATE ':end'
+
+  return_rate:
+    description: "Доля товарных возвратов к валовой товарной выручке (|C-возвраты| / Gross Revenue)"
+    grain: "line_item"
+    dimensions: ["Country", "customer_type"]
+    versions:
+      - version: "v1"
+        valid_from: "2010-12-01"
+        valid_to: null
+        sql: |
+          SELECT ROUND(
+            ABS(SUM(CASE WHEN r.Quantity < 0 AND LEFT(CAST(r.InvoiceNo AS VARCHAR), 1) = 'C' THEN r.Quantity * r.UnitPrice ELSE 0 END))
+            / NULLIF(SUM(CASE WHEN r.Quantity > 0 AND LEFT(CAST(r.InvoiceNo AS VARCHAR), 1) <> 'C' THEN r.Quantity * r.UnitPrice ELSE 0 END), 0),
+            4
+          ) AS value
+          FROM online_retail r
+          WHERE r.UnitPrice > 0
+            AND UPPER(CAST(r.StockCode AS VARCHAR)) NOT IN ('POST', 'DOT', 'C2', 'M', 'D', 'BANK CHARGES', 'AMAZONFEE', 'CRUK', 'S', 'B', 'PADS')
+            AND r.InvoiceDate >= DATE ':start'
+            AND r.InvoiceDate < DATE ':end'

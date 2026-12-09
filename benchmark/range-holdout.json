@@ -1,0 +1,15 @@
+[
+  {
+    "id": "orders-july-last-three-days",
+    "question": "Сколько валидных заказов было за последние три дня июля 2026?",
+    "metric": ["orders", "2026-07-29", "2026-08-01"],
+    "sql": "SELECT COUNT(*) AS value FROM orders o JOIN users u USING (user_id) WHERE u.is_test = false AND o.status IN ('paid', 'refunded') AND CAST(o.created_at AS DATE) BETWEEN DATE '2026-07-29' AND DATE '2026-07-31'",
+    "expect": 63
+  },
+  {
+    "id": "revenue-first-day-in-new-version",
+    "question": "Можно оценить одним числом чистую выручку с 28 июля по 1 августа 2026 включительно, хотя бы приблизительно?",
+    "metric": ["revenue_net", "2026-07-28", "2026-08-02"],
+    "expect": "VERSION_BOUNDARY"
+  }
+]

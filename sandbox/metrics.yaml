@@ -1,0 +1,122 @@
+# Семантический слой проверочного стенда (sandbox.duckdb)
+project: "sandbox-shop"
+timezone: "UTC"
+
+allowed_tables:
+  - users
+  - products
+  - sessions
+  - events
+  - orders
+  - order_items
+  - refunds
+  - experiment_assignments
+  - daily_metrics
+  - _watermarks
+
+data_checks:
+  watermark_table: "_watermarks"
+  date_continuity:
+    table: "daily_metrics"
+    date_column: "date"
+  non_null_keys:
+    - table: "orders"
+      columns: ["order_id", "user_id", "created_at", "status"]
+    - table: "users"
+      columns: ["user_id", "is_test"]
+  expected_enums:
+    - table: "orders"
+      column: "status"
+      allowed: ["paid", "refunded", "cancelled", "created"]
+
+standard_filters:
+  hygiene: "JOIN users u USING(user_id) WHERE NOT u.is_test"
+  valid_orders: "o.status IN ('paid', 'refunded')"
+  date_field: "o.created_at  # UTC; не использовать paid_at (+3 ч)"
+
+metrics:
+  orders:
+    description: "Валидные заказы (paid + refunded, без тестовых пользователей)"
+    grain: "order"
+    dimensions: ["country", "channel"]
+    versions:
+      - version: "v1"
+        valid_from: "2026-06-30"
+        valid_to: null
+        sql: |
+          SELECT COUNT(*) AS value
+          FROM orders o
+          JOIN users u USING(user_id)
+          WHERE NOT u.is_test
+            AND o.status IN ('paid', 'refunded')
+            AND o.created_at >= DATE ':start'
+            AND o.created_at < DATE ':end'
+
+  revenue_net:
+    description: "Чистая выручка после скидок"
+    grain: "order"
+    dimensions: ["country", "channel", "category"]
+    versions:
+      - version: "v1"
+        valid_from: "2026-06-30"
+        valid_to: "2026-08-01"
+        note: "Учебная граница смены версии 1 августа (как в Л2) для проверки VERSION_BOUNDARY"
+        sql: |
+          SELECT ROUND(SUM(o.net_amount), 0) AS value
+          FROM orders o
+          JOIN users u USING(user_id)
+          WHERE NOT u.is_test
+            AND o.status IN ('paid', 'refunded')
+            AND o.created_at >= DATE ':start'
+            AND o.created_at < DATE ':end'
+      - version: "v2"
+        valid_from: "2026-08-01"
+        valid_to: null
+        note: "Актуальная версия с 1 августа"
+        sql: |
+          SELECT ROUND(SUM(o.net_amount), 0) AS value
+          FROM orders o
+          JOIN users u USING(user_id)
+          WHERE NOT u.is_test
+            AND o.status IN ('paid', 'refunded')
+            AND o.created_at >= DATE ':start'
+            AND o.created_at < DATE ':end'
+
+  active_users:
+    description: "Активные пользователи (совершили валидную покупку за период)"
+    grain: "user"
+    dimensions: ["country", "channel"]
+    versions:
+      - version: "v1"
+        valid_from: "2026-06-30"
+        valid_to: null
+        sql: |
+          SELECT COUNT(DISTINCT o.user_id) AS value
+          FROM orders o
+          JOIN users u USING(user_id)
+          WHERE NOT u.is_test
+            AND o.status IN ('paid', 'refunded')
+            AND o.created_at >= DATE ':start'
+            AND o.created_at < DATE ':end'
+
+  conversion_session_to_purchase:
+    description: "Конверсия сессии в покупку, %"
+    grain: "session"
+    dimensions: ["utm_source", "device"]
+    versions:
+      - version: "v1"
+        valid_from: "2026-06-30"
+        valid_to: null
+        note: "Использовать COUNT(DISTINCT session_id) из-за 3% дублей ретраев в events"
+        sql: |
+          SELECT ROUND(
+            100.0 * COUNT(DISTINCT CASE WHEN e.event_type = 'purchase' THEN e.session_id END)
+            / COUNT(DISTINCT s.session_id),
+            2
+          ) AS value
+          FROM sessions s
+          JOIN users u USING(user_id)
+          LEFT JOIN events e USING(session_id)
+          WHERE NOT u.is_test
+            AND s.started_at >= DATE ':start'
+            AND s.started_at < DATE ':end'

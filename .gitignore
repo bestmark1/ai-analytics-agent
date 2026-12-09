@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.DS_Store
+
+# Generated databases, traces and local secrets
+*.duckdb
+*.duckdb.wal
+evidence.jsonl
+profile.json
+.env
+.env.*
+!.env.*.example
+
+# Local third-party course slides and transcripts (not redistributed)
+docs/ai-analytics-week/
