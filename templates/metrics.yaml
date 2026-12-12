@@ -13,6 +13,7 @@ allowed_tables:
 
 # Обязательные проверки качества данных, запускаемые check_slice.py до расчёта
 data_checks:
+  static_tables: []  # Только согласованные статические справочники
   watermark_table: "_watermarks"
   date_continuity:
     table: "daily_metrics"
@@ -35,6 +36,7 @@ standard_filters:
 metrics:
   net_revenue:
     description: "Чистая выручка (после скидок, без отмен и тестовых аккаунтов)"
+    base_table: orders
     grain: "order"
     dimensions: ["country", "channel"]
     versions:
@@ -65,6 +67,7 @@ metrics:
 
   active_users:
     description: "Активные пользователи (совершили хотя бы один валидный заказ за период)"
+    base_table: orders
     grain: "user"
     dimensions: ["country", "channel"]
     versions:

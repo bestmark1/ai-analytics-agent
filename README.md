@@ -39,10 +39,13 @@ ai-analytics-agent/
     └── test_starter_kit.py
 ```
 
+Для старых проектов добавьте `base_table` в каждую метрику и пересоберите снимок из исходных данных в новом каталоге. Подробности в [описании проверок](docs/analytics-checks.md).
+
 ## Запуск всех автотестов стенда
+
+Тесты собирают временную базу сами. Для ручной работы создайте отдельный стенд командой `uv run sandbox/build_sandbox.py --out <новый-путь.duckdb>`.
 
 ```bash
 cd /Users/bestmark1/Documents/AI_projects/ai-analytics-agent
-uv run sandbox/build_sandbox.py
-uv run --with pytest --with duckdb --with sqlglot --with pyyaml --with numpy --with pandas --with openpyxl --with scipy --with tea-tasting pytest -q sandbox/test_starter_kit.py
+uv run --python 3.13 --with sqlalchemy --with pytest --with duckdb --with sqlglot --with pyyaml --with numpy --with pandas --with openpyxl --with scipy --with tea-tasting pytest -q sandbox/test_starter_kit.py benchmark/test_pilot.py
 ```

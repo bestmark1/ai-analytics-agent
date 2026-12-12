@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["duckdb>=1.2", "pyyaml>=6.0"]
+# dependencies = ["duckdb>=1.2", "pyyaml>=6.0", "sqlglot>=26.0"]
 # ///
 """Deterministic preflight check for an analytical slice before any metric calculation.
 
@@ -24,6 +24,9 @@ import re
 import sys
 import duckdb
 import yaml
+import sqlglot
+from sqlglot import exp
+from sqlglot.optimizer.scope import traverse_scope
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 TZ_RE = re.compile(r"^[A-Za-z0-9_/+:-]{1,64}$")
@@ -47,6 +50,42 @@ def _safe_ident(name: str) -> str:
 
 def _parse_date(value: str) -> date:
     return date.fromisoformat(value)
+
+
+def _check_table_dates(
+    con: duckdb.DuckDBPyConnection,
+    wm_ident: str,
+    source_name: str | None,
+    required_tables: set[str],
+    existing_tables: set[str],
+    last_included_d: date,
+    failures: list[dict],
+) -> dict[str, str]:
+    """Require per-table evidence even when the snapshot-wide date looks current."""
+    columns = {col[0] for col in con.execute(f"DESCRIBE {wm_ident}").fetchall()}
+    table_dates = {}
+    if "table_dates" in columns:
+        query = f"SELECT table_dates FROM {wm_ident}"
+        if source_name:
+            query += " WHERE source_name = ?"
+        for (raw,) in con.execute(query, [source_name] if source_name else []).fetchall():
+            try:
+                dates = json.loads(raw)
+                if not isinstance(dates, dict):
+                    raise ValueError
+                for table in required_tables.intersection(dates):
+                    day = date.fromisoformat(dates[table])
+                    table_dates[table] = min(day, table_dates.get(table, day))
+            except (TypeError, ValueError):
+                failures.append({"code": "MISSING_WATERMARKS", "detail": "Invalid table_dates"})
+    for table in sorted(required_tables):
+        if table not in existing_tables:
+            failures.append({"code": "MISSING_TABLE", "detail": table})
+        elif table not in table_dates:
+            failures.append({"code": "MISSING_WATERMARKS", "detail": f"No closed date for {table}. Rebuild snapshot."})
+        elif table_dates[table] < last_included_d:
+            failures.append({"code": "INCOMPLETE_WINDOW", "detail": f"{table} closed through {table_dates[table]}, need {last_included_d}"})
+    return {k: str(d) for k, d in table_dates.items()}
 
 
 def check_slice(
@@ -93,6 +132,7 @@ def check_slice(
     last_included_d = end_d - timedelta(days=1)
     expected_days = (end_d - start_d).days
 
+    required_tables: set[str] = set()
     # 1. Check metric version boundaries in metrics.yaml
     if metric_name is not None:
         metrics_map = cfg.get("metrics", {})
@@ -128,7 +168,22 @@ def check_slice(
                         "detail": f"Period [{start_d}, {end_d}) is only partially covered by '{metric_name}' {v['version']} [{vf}, {vt})",
                     })
                 else:
+                    base = metrics_map[metric_name].get("base_table")
+                    try:
+                        tree = sqlglot.parse_one(v.get("sql") or "", read="duckdb")
+                        tables = {
+                            src.name for scope in traverse_scope(tree) for src in scope.sources.values()
+                            if isinstance(src, exp.Table) and isinstance(src.this, exp.Identifier)
+                        }
+                    except sqlglot.errors.SqlglotError as exc:
+                        failures.append({"code": "INVALID_METRIC_SQL", "detail": str(exc)})
+                        tables = set()
+                    if not isinstance(base, str) or base not in tables or base not in cfg.get("allowed_tables", []) or not IDENT_RE.fullmatch(base):
+                        failures.append({"code": "INVALID_BASE_TABLE", "detail": f"Check base_table for {metric_name}"})
+                    else:
+                        required_tables = (tables - set(cfg.get("data_checks", {}).get("static_tables", []))) | {base}
                     info["metric_version"] = {
+                        "base_table": base,
                         "version": v["version"],
                         "valid_from": str(vf),
                         "valid_to": str(vt) if vt else None,
@@ -150,6 +205,10 @@ def check_slice(
         if wm_table not in existing_tables:
             failures.append({"code": "MISSING_WATERMARKS", "detail": f"Table '{wm_table}' not found in {db_path.name}"})
         else:
+            if required_tables:
+                info["table_dates"] = _check_table_dates(
+                    con, wm_ident, source_name, required_tables, existing_tables, last_included_d, failures
+                )
             if source_name:
                 wm_rows = con.execute(
                     f"SELECT source_name, CAST(max_closed_date AS VARCHAR), CAST(loaded_at_utc AS VARCHAR), is_sampled "

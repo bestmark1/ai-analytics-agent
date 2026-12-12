@@ -748,6 +748,9 @@ def profile_duckdb(
     wm_df = pd.DataFrame([{
         "source_name": source_name,
         "max_closed_date": max_closed,
+        "table_dates": json.dumps({
+            name: table["suggested_max_closed_date"] for name, table in profile["tables"].items()
+        }),
         "loaded_at_utc": datetime.now(timezone.utc),
         "is_sampled": effective_sampled,
     }])

@@ -69,6 +69,7 @@ description: |
      - Нужны ли в этом проекте дополнительные модули: **A/B-эксперименты** (`run_ab.py`) и/или **ML-проверки** (`check_ml.py`)?
 4. **Собери артефакты и получи подтверждение:**
    - Сгенерируй `metrics.yaml` (версионированный, с `allowed_tables`, `expected_enums`, `non_null_keys`, `date_continuity`), `changelog.md` и `evals/test_analytics.py` (эталонные проверки + минимум 3 мутационные «мины»: неполный день, новый статус `enum`, блокировка небезопасного SQL / join fan-out).
+   - У каждой метрики укажи `base_table` — физическую таблицу, чьи строки нельзя размножать при JOIN. Все таблицы SQL выбранной версии, включая CTE, проверяются по `_watermarks.table_dates`. В `data_checks.static_tables` включай только подтверждённые статические справочники. Базовая таблица всегда требует даты. Отсутствие даты, отставание таблицы, `JOIN_FANOUT` или `JOIN_FANOUT_UNVERIFIED` блокируют число.
    - Покажи `metrics.yaml` пользователю, дождись «ок», прогони `pytest` и зафиксируй зелёный гейт.
 
 ---
@@ -102,8 +103,10 @@ description: |
      --evidence-log ~/.local/state/ai-analytics-agent/<slug>/evidence.jsonl
    ```
    - Защищает через `sqlglot` AST, DuckDB `READ_ONLY` + `enable_external_access=false`, детекцию `JOIN_FANOUT` (включая селективный `INNER JOIN`, `WHERE`, агрегации и `LIMIT`) и санитизацию prompt injection в строках. До создания `metrics.yaml` можно передавать `--profile profile.json` вместо `--metrics`, а для полного табличного экспорта — `--out-csv <path>`.
-   - Перед `JOIN` таблиц `1:N` предварительно агрегируй присоединяемую таблицу до ключа базовой (а для `M:N` при конфликтующих атрибутах не дедуплицируй произвольно без правила — фиксируй конфликт в `Unknowns`). Для малых сегментов (1–20 строк) указывай числитель/знаменатель и применяй empirical Bayes сглаживание `(a + m*p)/(n + m)`.
+   - Перед `JOIN` таблиц `1:N` предварительно агрегируй присоединяемую таблицу до ключа базовой (а для `M:N` при конфликтующих атрибутах не дедуплицируй произвольно без правила — фиксируй конфликт в `Unknowns`). Для малых сегментов показывай исходные числитель, знаменатель и долю. Сглаживание empirical Bayes `(a + m*p)/(n + m)` допустимо для сравнения долей в сопоставимых группах, если обоснованы общая доля `p` и вес `m`. Покажи оба значения рядом и поясни выбор параметров. Без обоснования оставь исходные данные и укажи неопределённость.
 4. **Проверь `changelog.md`**, но **никогда не выдавай совпадение по дате за доказанную причинность**.
+   - Раздели вклад объёма, структуры трафика и изменений внутри сегментов. Для конверсии сравни периоды при фиксированных долях сегментов базового периода и проверь парадокс Симпсона. Объём сам по себе меняет число покупок, при неизменных долях и конверсиях общая конверсия сохраняется. Отдельно покажи новые и исчезнувшие группы, сверь сумму вкладов с общей разницей.
+   - Если вывод зависит от спорного допущения, пересчитай при других обоснованных вариантах обработки выбросов или пропусков в том же периоде. Приведи диапазон результатов и скажи, меняется ли решение. Если проверка невозможна, зафиксируй ограничение. Не меняй утверждённую формулу и не обходи BLOCKED.
 5. **Двухслойный результат:**
    - В чат — кратко в 4 блоках: **Facts** (числа, `[start, end)`, часовой пояс, версия метрики, SQL evidence) / **Hypotheses** (с альтернативами) / **Unknowns** / **Next check**.
    - Полную воспроизводимую версию (таблицы, SQL, ограничения) сохраняй в `<project>/analytics/reports/YYYY-MM-DD-<topic>.md` (для разовых одношаговых справок файл можно не создавать).
@@ -116,12 +119,12 @@ description: |
 uv run /Users/bestmark1/Documents/AI_projects/ai-analytics-agent/scripts/run_ab.py \
   --db ~/.local/state/ai-analytics-agent/<slug>/snapshot.duckdb \
   --metrics <project>/analytics/metrics.yaml \
-  --sql "<SELECT 1 row per randomization unit, COALESCE(metric, 0) ...>" \
-  --itt-registry-table experiment_assignments \
+  --sql "<SELECT user_id, variant, assigned_at, observed_until, COALESCE(metric, 0) ...>" \
+  --window-days <days> --itt-registry-table experiment_assignments \
   --primary-metric <col> --primary-direction higher_is_better --business-floor <floor> \
   --guardrail-col <g_col> --guardrail-direction upper_is_bad --guardrail-limit <limit>
 ```
-Скрипт жёстко блокирует `UNIT_GRAIN_VIOLATION` (заказы вместо юзеров), `NULL_IN_METRIC` (незаполненные нули после `LEFT JOIN`), `SAMPLED_DATA`, `UNEXPECTED_VARIANT` и `ITT_VIOLATION` (по точным парам `(unit_id, variant)` против реестра; если реестр нужно отфильтровать, например `WHERE NOT is_test`, используй `--itt-registry-sql`, а для `--csv` — `--itt-registry-csv`), проверяет SRM (`p < 0,001`), учитывает направления метрик (`effect = treatment - control`; для `lower_is_better` `--business-floor <= 0`, для `higher_is_better` `--business-floor >= 0`; guardrail `upper_is_bad`/`lower_is_bad`) и выдаёт `decision.launch = true` только при **одновременно** пройденных SRM, `itt_verified`, `business_floor` и `guardrail`.
+Скрипт жёстко блокирует `UNIT_GRAIN_VIOLATION` (заказы вместо юзеров), `NULL_IN_METRIC` (незаполненные нули после `LEFT JOIN`), `SAMPLED_DATA`, `UNEXPECTED_VARIANT` и `ITT_VIOLATION` (по точным парам `(unit_id, variant)` против реестра; если реестр нужно отфильтровать, например `WHERE NOT is_test`, используй `--itt-registry-sql`, а для `--csv` — `--itt-registry-csv`), проверяет SRM (`p < 0,001`), учитывает направления метрик (`effect = treatment - control`; для `lower_is_better` `--business-floor <= 0`, для `higher_is_better` `--business-floor >= 0`; guardrail `upper_is_bad`/`lower_is_bad`) и выдаёт `decision.launch = true` только при **одновременно** пройденных SRM, `itt_verified`, `business_floor`, `guardrail` и `window_complete`. Задай окно до просмотра результатов. Для каждой единицы нужны время назначения `assigned_at` и подтверждённая граница полноты `observed_until` в UTC.
 
 ## Режим 4 · ML-проверки (подключается по требованию)
 Прочитай `references/ml-guardrails.md`. Используй детерминированные проверки:

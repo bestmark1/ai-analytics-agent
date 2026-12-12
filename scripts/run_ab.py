@@ -14,7 +14,7 @@ Enforces core Lesson 3 invariants in code before reporting any effect:
   5. Intersection-union launch decision:
        - benefit_passed: two-sided 95% CI lower bound > business_floor
        - safety_passed (optional): one-sided 95% upper bound of guardrail diff < guardrail_limit
-     Both must pass simultaneously. LLM only narrates the frozen JSON result.
+     Both require verified assignments and a complete observation window. LLM only narrates the frozen JSON result.
 """
 from __future__ import annotations
 
@@ -98,6 +98,25 @@ def _guardrail_bound(
     return float(g_diff - t_crit * g_se), "Welch t (one-sided 95% lower)", None
 
 
+def _window_complete(df: pd.DataFrame, days: int | None) -> bool:
+    if not isinstance(days, int) or isinstance(days, bool) or days <= 0:
+        return False
+    if not {"assigned_at", "observed_until"} <= set(df):
+        return False
+    try:
+        times = []
+        for column in ("assigned_at", "observed_until"):
+            if pd.api.types.is_numeric_dtype(df[column]):
+                return False
+            stamps = pd.to_datetime(df[column], utc=True, errors="coerce", format="ISO8601")
+            if stamps.isna().any():
+                return False
+            times.append(stamps)
+        return bool(((times[1] - times[0]) >= pd.Timedelta(days=days)).all())
+    except (OverflowError, ValueError):
+        return False
+
+
 def evaluate_ab(
     df: pd.DataFrame,
     unit_col: str,
@@ -117,6 +136,7 @@ def evaluate_ab(
     expected_assignments: dict | None = None,
     primary_direction: str = "higher_is_better",
     guardrail_direction: str = "upper_is_bad",
+    window_days: int | None = None,
 ) -> dict:
     # 1. Contract & ITT checks
     if primary_direction not in {"higher_is_better", "lower_is_better"}:
@@ -424,12 +444,15 @@ def evaluate_ab(
     else:
         launch_blocked_reason = "GUARDRAIL_NOT_CHECKED"
 
-    can_launch = bool((not srm_failed) and itt_verified and benefit_passed and (safety_passed is True))
+    window_complete = _window_complete(df, window_days)
+    can_launch = bool(window_complete and (not srm_failed) and itt_verified and benefit_passed and (safety_passed is True))
     if not can_launch and launch_blocked_reason is None:
         if srm_failed:
             launch_blocked_reason = "SRM_FAILED"
         elif not itt_verified:
             launch_blocked_reason = "ITT_NOT_VERIFIED"
+        elif not window_complete:
+            launch_blocked_reason = "OBSERVATION_WINDOW_UNVERIFIED"
         elif not benefit_passed:
             launch_blocked_reason = "BENEFIT_FLOOR_NOT_MET"
         elif safety_passed is False:
@@ -437,6 +460,8 @@ def evaluate_ab(
 
     out["decision"] = {
         "launch": can_launch,
+        "window_days": window_days,
+        "window_complete": window_complete,
         "srm_passed": not srm_failed,
         "benefit_passed": benefit_passed,
         "guardrail_checked": guardrail_checked,
@@ -476,6 +501,7 @@ def main() -> int:
         default="upper_is_bad",
         help="upper_is_bad: increase above limit fails (refunds/errors); lower_is_bad: drop below limit fails (retention)",
     )
+    parser.add_argument("--window-days", type=int, help="Required for launch. Supply assigned_at and observed_until in UTC.")
     parser.add_argument("--expected-ratio", default="0.5,0.5")
     parser.add_argument("--srm-alpha", type=float, default=0.001)
     parser.add_argument("--itt-registry-table", default=None, help="Optional assignment table in DuckDB to enforce full ITT")
@@ -627,6 +653,7 @@ def main() -> int:
         guardrail_col=args.guardrail_col,
         guardrail_limit=args.guardrail_limit,
         expected_ratio=(r_ctrl, r_treat),
+        window_days=args.window_days,
         srm_alpha=args.srm_alpha,
         expected_assignments=expected_assignments,
         primary_direction=args.primary_direction,

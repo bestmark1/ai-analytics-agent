@@ -72,6 +72,7 @@ standard_filters:
 metrics:
   net_revenue:
     description: "Чистая товарная выручка (продажи минус C-возвраты, включая гостей, без доставки/комиссий/нулевых цен), GBP"
+    base_table: retail_transactions
     grain: "line_item"
     dimensions: ["country", "customer_type"]
     versions:
@@ -89,6 +90,7 @@ metrics:
 
   gross_revenue:
     description: "Валовая товарная выручка (только продажи без C-возвратов, включая гостей, без доставки/комиссий/нулевых цен), GBP"
+    base_table: retail_transactions
     grain: "line_item"
     dimensions: ["country", "customer_type"]
     versions:
@@ -108,6 +110,7 @@ metrics:
 
   aov:
     description: "Средний чек товарных продаж (Gross товарная выручка / число уникальных продажных инвойсов), GBP"
+    base_table: retail_transactions
     grain: "invoice"
     dimensions: ["country", "customer_type"]
     versions:
@@ -130,6 +133,7 @@ metrics:
 
   return_amount:
     description: "Сумма товарных возвратов (модуль C-кредит-нот по товарам, без комиссий и нулевых списаний), GBP"
+    base_table: retail_transactions
     grain: "line_item"
     dimensions: ["country", "customer_type"]
     versions:
@@ -149,6 +153,7 @@ metrics:
 
   return_rate:
     description: "Доля товарных возвратов к валовой товарной выручке (|C-возвраты| / Gross Revenue), доля 0..1"
+    base_table: retail_transactions
     grain: "line_item"
     dimensions: ["country", "customer_type"]
     versions:

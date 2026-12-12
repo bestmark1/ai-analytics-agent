@@ -535,6 +535,7 @@ def run_query(
     config: dict | None = None,
     profile_path: Path | None = None,
     out_csv: Path | None = None,
+    strict_fanout: bool = False,
 ) -> dict:
     allowed_tables, session_tz = _load_allowed_and_timezone(metrics_path, profile_path, config)
 
@@ -595,7 +596,7 @@ def run_query(
                     _append_evidence(evidence_log, payload)
                     return payload
 
-        if out_csv is not None and (is_confirmed_fanout or fanout_check_status == "UNVERIFIED"):
+        if (strict_fanout or out_csv is not None) and (is_confirmed_fanout or fanout_check_status == "UNVERIFIED"):
             block_code = "JOIN_FANOUT" if is_confirmed_fanout else "JOIN_FANOUT_UNVERIFIED"
             payload = {
                 "status": "BLOCKED",
@@ -667,7 +668,7 @@ def run_query(
                     "Pre-aggregate 1:N tables before JOIN."
                 )
 
-        if out_csv is not None and is_confirmed_fanout:
+        if (strict_fanout or out_csv is not None) and is_confirmed_fanout:
             if tmp_csv is not None and tmp_csv.exists():
                 tmp_csv.unlink()
             payload = {
@@ -782,7 +783,7 @@ def run_metric(
         sql = definitions[0].replace("':start'", f"'{start_date}'").replace("':end'", f"'{end_date}'")
         result = run_query(
             db_path, metrics_path, sql, max_rows=max_rows, evidence_log=evidence_log,
-            connection=connection, config=config,
+            connection=connection, config=config, base_table=version["base_table"], strict_fanout=True,
         )
         return {**result, "preflight": checked}
 

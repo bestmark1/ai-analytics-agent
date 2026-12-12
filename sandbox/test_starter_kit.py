@@ -574,6 +574,8 @@ def test_run_ab_full_itt_with_cuped_ratio_and_guardrail(sandbox_db: Path):
 
     # Independent pre-experiment baseline covariate (never derived from post-treatment outcome)
     rng = np.random.default_rng(42)
+    itt_df["assigned_at"] = "2026-06-30"
+    itt_df["observed_until"] = "2026-08-31"
     itt_df["pre_rev"] = rng.normal(3000, 1000, len(itt_df))
 
     res = run_ab.evaluate_ab(
@@ -590,6 +592,7 @@ def test_run_ab_full_itt_with_cuped_ratio_and_guardrail(sandbox_db: Path):
         guardrail_col="has_refund",
         guardrail_limit=0.05,
         expected_assignments=expected_assignments,
+        window_days=62,
     )
     assert res["status"] == "OK", res
     assert res["itt_verified"] is True
@@ -1137,8 +1140,11 @@ def test_run_ab_blocks_null_metrics_enforces_directions_and_requires_itt_for_lau
         "latency_ms": np.concatenate([rng.normal(200, 10, n), rng.normal(190, 10, n)]),
         "err": np.concatenate([np.array([1] * 10 + [0] * 990), np.array([1] * 10 + [0] * 990)]),
     })
+    df_lat["assigned_at"] = "2026-01-01"
+    df_lat["observed_until"] = "2026-01-08"
     res_lat = run_ab.evaluate_ab(
         df_lat, "user_id", "variant", "A", "B", "latency_ms",
+        window_days=7,
         business_floor=-5.0,
         primary_direction="lower_is_better",
         guardrail_col="err",
@@ -1154,6 +1160,7 @@ def test_run_ab_blocks_null_metrics_enforces_directions_and_requires_itt_for_lau
     # 4) Without ITT registry, launch MUST be False (blocked_reason=ITT_NOT_VERIFIED)
     res_no_itt = run_ab.evaluate_ab(
         df_lat, "user_id", "variant", "A", "B", "latency_ms",
+        window_days=7,
         business_floor=-5.0,
         primary_direction="lower_is_better",
         guardrail_col="err",
@@ -1547,3 +1554,76 @@ def test_check_ml_group_type_mismatch_mixed_tz_dsl_series_dos_bool_fillna_and_ju
     assert check_ml.evaluate_judge(pd.DataFrame(columns=["gold_relevant", "label"]))["status"] == "FAIL"
     res_flt = check_ml.evaluate_judge(pd.DataFrame({"gold_relevant": [1.0, 0.0, "unknown"], "label": [1.0, 0.0, "unknown"]}))
     assert res_flt["status"] == "OK" and res_flt["accuracy_on_answered_known_gold"] == 1.0
+
+
+@pytest.mark.parametrize("scenario", ["stale", "stale_join", "fanout", "unverified", "missing_base", "missing_dates", "safe"])
+def test_named_metric_dependencies(tmp_path, scenario):
+    db = tmp_path / "shop.duckdb"
+    with duckdb.connect(str(db)) as con:
+        con.execute("CREATE TABLE orders AS SELECT i id_order, DATE '2026-01-01'+i::INT d, 100 amount FROM range(10) t(i)")
+        con.execute("CREATE TABLE daily AS SELECT DATE '2026-01-01'+i::INT d FROM range(31) t(i)")
+        con.execute("CREATE TABLE items AS SELECT id_order, d FROM orders CROSS JOIN range(2)")
+        ingest_and_profile.profile_duckdb(con, "shop")
+        if scenario == "missing_dates":
+            con.execute("ALTER TABLE _watermarks DROP COLUMN IF EXISTS table_dates")
+    join = " JOIN items USING(id_order)" if scenario == "fanout" else ""
+    sql = f"SELECT COALESCE(SUM(amount),0) AS value FROM orders o{join} WHERE o.d>=DATE ':start' AND o.d<DATE ':end'"
+    if scenario == "stale_join":
+        sql = ("WITH totals AS (SELECT d, SUM(amount) AS amount FROM orders GROUP BY d) "
+               "SELECT SUM(amount) FROM daily LEFT JOIN totals USING(d) WHERE d>=DATE ':start' AND d<DATE ':end'")
+    elif scenario == "unverified":
+        sql = ("WITH o AS (SELECT * FROM orders) SELECT SUM(amount) FROM o JOIN items USING(id_order) "
+               "WHERE o.d>=DATE ':start' AND o.d<DATE ':end'")
+    metric = {"versions": [{"version": "v1", "valid_from": "2026-01-01", "sql": sql}]}
+    if scenario != "missing_base":
+        metric["base_table"] = "daily" if scenario == "stale_join" else "orders"
+    cfg = tmp_path / "metrics.yaml"
+    cfg.write_text(json.dumps({"allowed_tables": ["orders", "items", "daily"], "metrics": {"sales": metric}}))
+    start, end = ("2026-01-20", "2026-01-21") if scenario.startswith("stale") else ("2026-01-01", "2026-01-02")
+    result = query_ro.run_metric(db, cfg, "sales", start, end)
+    if scenario == "safe":
+        assert result["rows"] == [{"value": 100}]
+        return
+    assert result["status"] == "BLOCKED" and "rows" not in result, result
+    if scenario in {"fanout", "unverified"}:
+        assert result["code"] == ("JOIN_FANOUT" if scenario == "fanout" else "JOIN_FANOUT_UNVERIFIED")
+    else:
+        code = {"stale": "INCOMPLETE_WINDOW", "stale_join": "INCOMPLETE_WINDOW", "missing_base": "INVALID_BASE_TABLE",
+                "missing_dates": "MISSING_WATERMARKS"}[scenario]
+        assert code in {f["code"] for f in result["preflight"]["failures"]}
+
+
+def test_ab_requires_full_window(tmp_path, monkeypatch, capsys):
+    registry = {i: "A" if i < 500 else "B" for i in range(1000)}
+    df = pd.DataFrame([(i, v, 10 * (v == "B") + i % 5, int(i % 10 == 0)) for i, v in registry.items()],
+                      columns=["id", "v", "amount", "bad"])
+
+    def decision(**kwargs):
+        return run_ab.evaluate_ab(df, "id", "v", "A", "B", "amount", guardrail_col="bad",
+                                  guardrail_limit=.05, expected_assignments=registry, **kwargs)["decision"]
+
+    assert decision()["launch"] is False
+    assert decision(window_days=7)["launch"] is False
+    df["assigned_at"] = "2026-01-24T12:00:00Z"
+    df["observed_until"] = "2026-01-31T12:00:00Z"
+    assert decision(window_days=7)["launch"] is True
+    assert decision(window_days=0)["launch"] is False
+    assert decision(window_days=True)["launch"] is False
+    registry_csv = tmp_path / "registry.csv"
+    data_csv = tmp_path / "ab.csv"
+    df[["id", "v"]].to_csv(registry_csv, index=False)
+    for days, ready in [(7, True), (8, False)]:
+        df.to_csv(data_csv, index=False)
+        monkeypatch.setattr(sys, "argv", [
+            "run_ab.py", "--csv", str(data_csv), "--itt-registry-csv", str(registry_csv),
+            "--unit-col", "id", "--variant-col", "v", "--primary-metric", "amount",
+            "--guardrail-col", "bad", "--guardrail-limit", "0.05", "--window-days", str(days),
+        ])
+        assert run_ab.main() == 0
+        result = json.loads(capsys.readouterr().out)["decision"]
+        assert result["window_complete"] is ready and result["launch"] is ready
+        if not ready:
+            assert result["blocked_reason"] == "OBSERVATION_WINDOW_UNVERIFIED"
+    for late in ("2026-01-24T12:00:01Z", "2026-01-30T12:00:00Z", None, "invalid"):
+        df.loc[999, "assigned_at"] = late
+        assert decision(window_days=7)["launch"] is False

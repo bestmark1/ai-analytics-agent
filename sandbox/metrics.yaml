@@ -15,6 +15,7 @@ allowed_tables:
   - _watermarks
 
 data_checks:
+  static_tables: [users]  # Справочник без требования ежедневного обновления
   watermark_table: "_watermarks"
   date_continuity:
     table: "daily_metrics"
@@ -37,6 +38,7 @@ standard_filters:
 metrics:
   orders:
     description: "Валидные заказы (paid + refunded, без тестовых пользователей)"
+    base_table: orders
     grain: "order"
     dimensions: ["country", "channel"]
     versions:
@@ -54,6 +56,7 @@ metrics:
 
   revenue_net:
     description: "Чистая выручка после скидок"
+    base_table: orders
     grain: "order"
     dimensions: ["country", "channel", "category"]
     versions:
@@ -84,6 +87,7 @@ metrics:
 
   active_users:
     description: "Активные пользователи (совершили валидную покупку за период)"
+    base_table: orders
     grain: "user"
     dimensions: ["country", "channel"]
     versions:
@@ -101,6 +105,7 @@ metrics:
 
   conversion_session_to_purchase:
     description: "Конверсия сессии в покупку, %"
+    base_table: sessions
     grain: "session"
     dimensions: ["utm_source", "device"]
     versions:

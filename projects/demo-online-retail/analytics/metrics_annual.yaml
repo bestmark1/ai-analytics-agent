@@ -71,6 +71,7 @@ standard_filters:
 metrics:
   net_revenue:
     description: "Чистая товарная выручка (годовая выгрузка Excel, совпадает с PG v1 до пенни), GBP"
+    base_table: online_retail
     grain: "line_item"
     dimensions: ["Country", "customer_type"]
     versions:
@@ -88,6 +89,7 @@ metrics:
 
   gross_revenue:
     description: "Валовая товарная выручка (только продажи без C-возвратов), GBP"
+    base_table: online_retail
     grain: "line_item"
     dimensions: ["Country", "customer_type"]
     versions:
@@ -106,6 +108,7 @@ metrics:
 
   aov:
     description: "Средний чек товарных продаж (Gross / число продажных инвойсов), GBP"
+    base_table: online_retail
     grain: "invoice"
     dimensions: ["Country", "customer_type"]
     versions:
@@ -127,6 +130,7 @@ metrics:
 
   return_amount:
     description: "Сумма товарных C-возвратов (модуль), GBP"
+    base_table: online_retail
     grain: "line_item"
     dimensions: ["Country", "customer_type"]
     versions:
@@ -145,6 +149,7 @@ metrics:
 
   return_rate:
     description: "Доля товарных возвратов к валовой товарной выручке (|C-возвраты| / Gross Revenue)"
+    base_table: online_retail
     grain: "line_item"
     dimensions: ["Country", "customer_type"]
     versions:
