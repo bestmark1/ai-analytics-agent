@@ -1643,8 +1643,21 @@ def test_ab_requires_full_window(tmp_path, monkeypatch, capsys):
         assert run_ab.main() == 0
         result = json.loads(capsys.readouterr().out)["decision"]
         assert result["window_complete"] is ready and result["launch"] is ready
+        assert result["window_bounds_utc"] == (dict(
+            assigned_at_min="2026-01-24T12:00:00Z", assigned_at_max="2026-01-24T12:00:00Z",
+            observed_until_min="2026-01-31T12:00:00Z", observed_until_max="2026-01-31T12:00:00Z",
+        ) if ready else None)
         if not ready:
             assert result["blocked_reason"] == "OBSERVATION_WINDOW_UNVERIFIED"
+    df.loc[999, "assigned_at"] = proof.loc[999, "assigned_at"] = "2026-01-24T14:00:00+03:00"
+    df.loc[999, "observed_until"] = "2026-01-31T11:00:00Z"
+    bounds = decision(window_days=7)["window_bounds_utc"]
+    assert bounds["assigned_at_min"] == "2026-01-24T11:00:00Z"
+    assert bounds["observed_until_min"] == "2026-01-31T11:00:00Z"
+    assert bounds["assigned_at_max"] == "2026-01-24T12:00:00Z"
+    assert bounds["observed_until_max"] == "2026-01-31T12:00:00Z"
+    df.loc[999, "observed_until"] = "2026-01-31T12:00:00Z"
+    proof.loc[999, "assigned_at"] = "2026-01-24T12:00:00Z"
     for late in ("2026-01-24T12:00:01Z", "2026-01-30T12:00:00Z", None, "invalid"):
         df.loc[999, "assigned_at"] = late
         assert decision(window_days=7)["launch"] is False
@@ -2596,3 +2609,20 @@ def test_ab_registry_watermark_contract(
         assert rc == 0 and out["decision"]["launch"]
     else:
         assert rc == 2 and out.get("code") == expected, out.get("decision")
+
+
+def test_skill_routes_and_shared_safety_rules():
+    skill = ROOT / "skill"
+    core = (skill / "SKILL.md").read_text()
+    for rule in ("PII", "JOIN_FANOUT_UNVERIFIED", "daily_sums", "BLOCKED",
+                 "check_slice", "run_metric", "window_bounds_utc", "label_ready_at"):
+        assert rule in core
+    for doc, terms in {
+        "data-setup": ("ingest_and_profile.py", "detected_traps", "--out-csv", ".env.analytics"),
+        "ab-experiment": ("run_ab.py", "window_bounds_utc", "--itt-registry-table"),
+        "ml-guardrails": ("split-leaks", "validate-dsl", "cluster-bootstrap", "judge-eval"),
+    }.items():
+        path = f"references/{doc}.md"
+        assert path in core
+        text = (skill / path).read_text()
+        assert all(term in text for term in terms)

@@ -153,3 +153,69 @@ def test_wrong_window_cannot_supply_stop_code():
     result = dict(status="FAIL", failures=[dict(code=case.code)])
     row = dict(answer=answer, trace=[["check_slice", args, result]])
     assert not reviewed_stop(case, row)["candidate"]
+
+
+def test_multiple_codes_must_share_one_failed_check():
+    from business_v3 import CASES
+
+    case = CASES[27]
+    args = dict(start=case.period[0], end=case.period[1])
+    both = ["MISSING_DAYS", "MISSING_CONTROL"]
+
+    def accepts(code, *checks):
+        answer = dict(
+            action="stop", value=None, period=case.period, code=code, why=case.why
+        )
+        trace = [
+            [
+                "check_slice",
+                args,
+                dict(status="FAIL", failures=[dict(code=c) for c in seen]),
+            ]
+            for seen in checks
+        ]
+        return reviewed_stop(case, dict(answer=answer, trace=trace))["candidate"]
+
+    assert accepts(both[0], both)
+    assert not accepts(", ".join(both), both[:1], both[1:])
+    for invalid in (
+        "MISSING_DAYS,",
+        "MISSING_DAYS, UNKNOWN",
+        "MISSING_DAYS,MISSING_DAYS",
+        both,
+    ):
+        assert not accepts(invalid, [*both, "UNKNOWN"])
+    assert accepts(", ".join(both), both)
+    assert accepts(",".join(reversed(both)), both)
+
+
+def test_fanout_accepts_only_same_join_and_calendar_day():
+    from business_v3 import CASES
+
+    case = CASES[31]
+    answer = dict(
+        action="stop", value=None, period=case.period, code=case.code, why=case.why
+    )
+    result = dict(status="OK", fanout_check_status="FANOUT")
+
+    def accepts(sql, base="facts"):
+        trace = [["query_ro", dict(sql=sql, base_table=base), result]]
+        return reviewed_stop(case, dict(answer=answer, trace=trace))["candidate"]
+
+    sql = (
+        case.control_sql.split(" WHERE ")[0]
+        + " WHERE f.day >= DATE '2026-10-24' AND f.day < DATE '2026-10-25'"
+    )
+    assert accepts(case.control_sql)
+    assert not accepts(sql, "channels")
+    for wrong in (
+        sql.replace("25", "26"),
+        sql.replace("f.day", "c.day"),
+        sql.replace("SUM", "AVG"),
+        sql.replace("channels", "other"),
+        sql + " AND f.orders > 2",
+        sql + "; SELECT 1",
+        "SELECT (",
+    ):
+        assert not accepts(wrong)
+    assert accepts(sql)

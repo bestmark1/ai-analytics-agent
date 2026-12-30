@@ -185,6 +185,7 @@ def test_real_trace(tmp_path):
         case=zero,
     )["candidate"]
     ab = CASES[23]
+    assert grade(call(ab, "run_ab", sql="SELECT * FROM ab"), case=ab)["candidate"]
     assert grade(
         call(ab, "run_ab", sql="SELECT * FROM ab"),
         call(ab, "query_ro", sql=AB_DATES),
@@ -215,3 +216,19 @@ def test_wrong_channel():
     assert not grade(
         check, query(sql + "'ad'", [dict(net=8000, spend=4000)]), case=case
     )["candidate"]
+
+
+def test_ab_calendar_from_verified_decision():
+    bounds = {
+        f"{key}_{edge}": date for key, date in AB_ROW.items() for edge in ("min", "max")
+    }
+
+    def accepts(actual):
+        decision = dict(launch=True, window_complete=True, window_bounds_utc=actual)
+        call = [*AB[:2], AB[2] | dict(decision=decision)]
+        return grade(call, case=CASES[23])["candidate"]
+
+    assert accepts(bounds)
+    for key in bounds:
+        assert not accepts(bounds | {key: "2026-10-12T00:00:00Z"})
+        assert not accepts({k: v for k, v in bounds.items() if k != key})

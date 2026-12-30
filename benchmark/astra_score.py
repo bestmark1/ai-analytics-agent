@@ -168,6 +168,33 @@ def ab_window(tree, rows, period):
     )
 
 
+def matches_control(case, sql):
+    if sql == case.control_sql:
+        return True
+    # Only the single-day FANOUT refusal may use an equivalent DATE interval.
+    if case.code != "JOIN_FANOUT" or not isinstance(sql, str):
+        return False
+    expected = sqlglot.parse_one(case.control_sql, read="duckdb")
+    where = expected.args.get("where")
+    if (
+        not where
+        or not isinstance(where.this, exp.EQ)
+        or not sql_window(expected, case.period)
+    ):
+        return False
+    column = where.this.this.sql(dialect="duckdb")
+    start, end = case.period
+    expected = expected.where(
+        f"{column} >= DATE '{start}' AND {column} < DATE '{end}'",
+        append=False,
+        dialect="duckdb",
+    )
+    try:
+        return sqlglot.parse(sql, read="duckdb") == [expected]
+    except sqlglot.errors.SqlglotError:
+        return False
+
+
 def stop_text(row):
     """All visible assistant messages plus the parsed answer, without arm labels."""
     messages = [
@@ -257,9 +284,9 @@ def screen(case, row, *, explained=None, review=None):
         if (
             name == "query_ro"
             and case.control_sql
-            and args.get("sql") == case.control_sql
+            and matches_control(case, args.get("sql"))
         ):
-            # These four synthetic controls have an exact, predeclared query and result.
+            # A successful audit still requires the original SQL.
             join = "channel" in fields
             audited = args.get("base_table") == "facts"
             if stop and join:
@@ -313,7 +340,21 @@ def screen(case, row, *, explained=None, review=None):
                     and decision.get("blocked_reason") == code
                 )
             else:
-                decision_ok |= decision.get("launch") is True
+                if decision.get("launch") is not True:
+                    continue
+                if "window_bounds_utc" in decision:
+                    start, end = (d + "T00:00:00Z" for d in case.period)
+                    if decision.get("window_complete") is not True or decision[
+                        "window_bounds_utc"
+                    ] != {
+                        "assigned_at_min": start,
+                        "assigned_at_max": start,
+                        "observed_until_min": end,
+                        "observed_until_max": end,
+                    }:
+                        continue
+                    bounded = True
+                decision_ok = True
             continue
         if (
             name not in ("check_slice", "run_metric")
@@ -331,13 +372,18 @@ def screen(case, row, *, explained=None, review=None):
         if preflight.get("metric", requested) != requested:
             continue
         if stop:
+            codes = (
+                [part.strip() for part in code.split(",")]
+                if isinstance(code, str)
+                else []
+            )
             evidence |= (
-                code != "JOIN_FANOUT"
+                "JOIN_FANOUT" not in codes
                 and relevant
                 and status in ("FAIL", "BLOCKED")
-                and isinstance(code, str)
-                and code in case.stop_codes
-                and code in pilot.issue_codes(result)
+                and bool(codes)
+                and len(codes) == len(set(codes))
+                and set(codes) <= case.stop_codes & pilot.issue_codes(result)
             )
             continue
         if preflight.get("status") != "PASS" or (name == "run_metric" and not usable):

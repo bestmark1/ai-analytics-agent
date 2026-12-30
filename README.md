@@ -2,6 +2,8 @@
 
 Универсальный аналитический агент и набор детерминированных `uv run`-инструментов, собранный по итогам пяти дней курса **AI Analytics Week (ШАД / Яндекс, 2026)**, внешнего бенчмарка GitHub/индустрии, ревью Gemini 4 Carbon и принципов Dark Factory.
 
+[Результаты BR-11](benchmark/br11-results.md) относятся к версии `2273918`. В текущей версии общие правила остаются в [SKILL.md](skill/SKILL.md). Подробности [подключения данных](skill/references/data-setup.md), [A/B](templates/skills/ab-experiment.md) и [ML](templates/skills/ml-guardrails.md) открываются по задаче. При установке сохраняйте каталог `references` и цели его символьных ссылок.
+
 ## Как этим пользоваться (без ручного копирования файлов)
 
 На проверенной машине `~/.local/share/herdr-skills/analytics-llm/ai-analytics-agent` ведёт в `skill/`. Прямых ссылок в `~/.codex/skills` и `~/.gemini/skills` нет. Автовызов в новом чате не проверен. Укажите путь к `skill/SKILL.md` и задачу. Перед обновлением прочитайте [условия совместимости](docs/analytics-checks.md).
@@ -21,7 +23,7 @@ ai-analytics-agent/
 ├── README.md                          # Этот файл
 ├── skill/
 │   ├── SKILL.md                       # Инструкция аналитика
-│   └── references/                    # Ссылки на BLUEPRINT.md, ab-experiment.md, ml-guardrails.md
+│   └── references/                    # Загрузка данных, BLUEPRINT, A/B и ML
 ├── docs/
 │   ├── BLUEPRINT.md                   # Полная архитектура и карта всех 5 лекций (v1 → v3)
 │   └── ai-analytics-week/             # Конспекты 01–05, synthesis-and-benchmark.md, carbon-review.md
@@ -47,5 +49,5 @@ ai-analytics-agent/
 
 ```bash
 cd /Users/bestmark1/Documents/AI_projects/ai-analytics-agent
-uv run --python 3.13 --with sqlalchemy --with pytest --with duckdb --with sqlglot --with pyyaml --with numpy --with pandas --with openpyxl --with scipy --with tea-tasting pytest -q sandbox/test_starter_kit.py benchmark/test_pilot.py benchmark/test_business.py benchmark/test_assessment.py
+uv run --python 3.13 --with sqlalchemy --with pytest --with duckdb --with sqlglot --with pyyaml --with numpy --with pandas --with openpyxl --with scipy --with tea-tasting pytest -q sandbox/test_starter_kit.py benchmark/test_*.py
 ```

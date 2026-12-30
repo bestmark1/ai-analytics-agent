@@ -126,23 +126,29 @@ def _registry_error(df, registry, metrics):
     return None
 
 
-def _window_complete(df: pd.DataFrame, days: int | None) -> bool:
+def _window_bounds(df: pd.DataFrame, days: int | None) -> dict[str, str] | None:
     if not isinstance(days, int) or isinstance(days, bool) or days <= 0:
-        return False
+        return None
     if not {"assigned_at", "observed_until"} <= set(df):
-        return False
+        return None
     try:
         times = []
         for column in ("assigned_at", "observed_until"):
             if pd.api.types.is_numeric_dtype(df[column]):
-                return False
+                return None
             stamps = pd.to_datetime(df[column], utc=True, errors="coerce", format="ISO8601")
             if stamps.isna().any():
-                return False
+                return None
             times.append(stamps)
-        return bool(((times[1] - times[0]) >= pd.Timedelta(days=days)).all())
+        if df.empty or not ((times[1] - times[0]) >= pd.Timedelta(days=days)).all():
+            return None
+        return {
+            f"{name}_{edge}": value.isoformat().replace("+00:00", "Z")
+            for name, stamps in zip(("assigned_at", "observed_until"), times)
+            for edge, value in (("min", stamps.min()), ("max", stamps.max()))
+        }
     except (OverflowError, ValueError):
-        return False
+        return None
 
 
 def evaluate_ab(
@@ -497,7 +503,8 @@ def evaluate_ab(
     else:
         launch_blocked_reason = "GUARDRAIL_NOT_CHECKED"
 
-    window_complete = time_error is None and _window_complete(df, window_days)
+    bounds = _window_bounds(df, window_days) if time_error is None else None
+    window_complete = bounds is not None
     can_launch = bool(window_complete and (not srm_failed) and itt_verified and benefit_passed and (safety_passed is True))
     if not can_launch and launch_blocked_reason is None:
         if srm_failed:
@@ -515,6 +522,7 @@ def evaluate_ab(
         "launch": can_launch,
         "window_days": window_days,
         "window_complete": window_complete,
+        "window_bounds_utc": bounds,
         "srm_passed": not srm_failed,
         "benefit_passed": benefit_passed,
         "guardrail_checked": guardrail_checked,
