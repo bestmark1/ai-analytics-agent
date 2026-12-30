@@ -17,6 +17,8 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
+import yaml
 import sys
 import duckdb
 import numpy as np
@@ -164,7 +166,8 @@ def test_query_ro_detects_selective_where_fanout_and_supports_profile_and_csv(sa
     assert "[SANITIZED: instruction-like text in data]" in exported["title"].tolist()
 
 
-def test_month_metric_blocks_unclosed_month_before_sql(sandbox_db: Path, tmp_path: Path):
+def test_month_metric_blocks_unclosed_month_before_sql(sandbox_db: Path, tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(query_ro,"run_query",lambda *a,**kw:pytest.fail("unexpected metric SQL"))
     log = tmp_path / "evidence.jsonl"
     result = query_ro.run_month_metric(sandbox_db, METRICS, "revenue_net", "2026-08", evidence_log=log)
     assert result["status"] == "BLOCKED", result
@@ -173,7 +176,8 @@ def test_month_metric_blocks_unclosed_month_before_sql(sandbox_db: Path, tmp_pat
     }
     assert "INCOMPLETE_WINDOW" in {issue["code"] for issue in result["preflight"]["failures"]}
     assert result.get("rows") is None
-    assert not log.exists()
+    event=json.loads(log.read_text())
+    assert event["stage"]=="preflight" and event["reason"] and "sql" not in event
 
 
 def test_month_metric_uses_checked_month_and_metric_version(sandbox_db: Path, tmp_path: Path):
@@ -183,7 +187,10 @@ def test_month_metric_uses_checked_month_and_metric_version(sandbox_db: Path, tm
     assert result["preflight"]["metric_version"]["version"] == "v1"
     assert result["rows"] == [{"value": 659}]
     evidence = json.loads(log.read_text())
-    assert "DATE '2026-07-01'" in evidence["sql"] and "DATE '2026-08-01'" in evidence["sql"]
+    assert "2026-07-01" in evidence["sql"] and "2026-08-01" in evidence["sql"]
+    assert "paid" not in evidence["sql"]
+    import hashlib
+    assert evidence["sql_sha256"]==hashlib.sha256(result["sql"].encode()).hexdigest()
 
 
 @pytest.mark.parametrize(
@@ -194,15 +201,18 @@ def test_month_metric_uses_checked_month_and_metric_version(sandbox_db: Path, tm
         ("2026-02-30", "2026-03-01", "INVALID_DATE"),
     ],
 )
-def test_metric_blocks_a_failed_range_before_sql(sandbox_db: Path, tmp_path: Path, start, end, code):
+def test_metric_blocks_a_failed_range_before_sql(sandbox_db: Path, tmp_path: Path, start, end, code, monkeypatch):
+    monkeypatch.setattr(query_ro,"run_query",lambda *a,**kw:pytest.fail("unexpected metric SQL"))
     log = tmp_path / "evidence.jsonl"
     result = query_ro.run_metric(sandbox_db, METRICS, "revenue_net", start, end, evidence_log=log)
     assert result["status"] == "BLOCKED" and "rows" not in result
     assert code in {issue["code"] for issue in result["preflight"]["failures"]}
-    assert not log.exists()
+    event=json.loads(log.read_text())
+    assert event["stage"]=="preflight" and event["reason"] and "sql" not in event
 
 
-def test_metric_blocks_unknown_order_status_before_sql(sandbox_db: Path, tmp_path: Path):
+def test_metric_blocks_unknown_order_status_before_sql(sandbox_db: Path, tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(query_ro,"run_query",lambda *a,**kw:pytest.fail("unexpected metric SQL"))
     drift = tmp_path / "status-drift.duckdb"
     shutil.copyfile(sandbox_db, drift)
     with duckdb.connect(str(drift)) as connection:
@@ -211,7 +221,8 @@ def test_metric_blocks_unknown_order_status_before_sql(sandbox_db: Path, tmp_pat
     result = query_ro.run_metric(drift, METRICS, "orders", "2026-08-24", "2026-08-31", evidence_log=log)
     assert result["status"] == "BLOCKED" and "rows" not in result
     assert "UNEXPECTED_ENUM" in {issue["code"] for issue in result["preflight"]["failures"]}
-    assert not log.exists()
+    event=json.loads(log.read_text())
+    assert event["stage"]=="preflight" and event["reason"] and "sql" not in event
 
 
 def test_query_ro_sanitizes_prompt_injection_preserving_price(sandbox_db: Path, tmp_path: Path):
@@ -592,6 +603,8 @@ def test_run_ab_full_itt_with_cuped_ratio_and_guardrail(sandbox_db: Path):
         guardrail_col="has_refund",
         guardrail_limit=0.05,
         expected_assignments=expected_assignments,
+        registry=itt_df[["user_id","variant","assigned_at"]].assign(**{
+            k+"_closed_at":"2026-08-31" for k in ("rev","orders_cnt","has_refund")}),
         window_days=62,
     )
     assert res["status"] == "OK", res
@@ -670,14 +683,14 @@ def test_check_ml_split_leaks_and_dsl_and_bootstrap_and_judge():
 def test_check_ml_split_leaks_handles_yyyymmdd_and_missing_label_ready():
     train = pd.DataFrame({"obs_date": [20260111, 20260128], "score": [0.1, 0.9]})
     valid = pd.DataFrame({"obs_date": [20260129, 20260130], "score": [0.2, 0.8]})
-    res = check_ml.check_split_leaks(train, valid, timestamp_col="obs_date")
+    res = check_ml.check_split_leaks(train, valid, timestamp_col="obs_date",label_ready_col="obs_date")
     assert res["status"] == "PASS", res
     assert res["train_label_ready_max"].startswith("2026-01-28")
     assert res["valid_timestamp_min"].startswith("2026-01-29")
-    assert res["warnings"]
+    assert check_ml.check_split_leaks(train,valid,timestamp_col="obs_date")["status"]=="FAIL"
 
     overlap_valid = pd.DataFrame({"obs_date": [20260128, 20260130], "score": [0.2, 0.8]})
-    bad = check_ml.check_split_leaks(train, overlap_valid, timestamp_col="obs_date")
+    bad = check_ml.check_split_leaks(train, overlap_valid, timestamp_col="obs_date",label_ready_col="obs_date")
     assert bad["status"] == "FAIL"
     assert "TEMPORAL_OVERLAP" in {f["code"] for f in bad["failures"]}
 
@@ -1145,6 +1158,7 @@ def test_run_ab_blocks_null_metrics_enforces_directions_and_requires_itt_for_lau
     res_lat = run_ab.evaluate_ab(
         df_lat, "user_id", "variant", "A", "B", "latency_ms",
         window_days=7,
+        registry=df_lat[["user_id","variant","assigned_at"]].assign(latency_ms_closed_at="2026-01-08",err_closed_at="2026-01-08"),
         business_floor=-5.0,
         primary_direction="lower_is_better",
         guardrail_col="err",
@@ -1514,7 +1528,8 @@ def test_run_ab_floor_sign_all_zero_monetary_guardrail_non_finite_sampled_db_and
     assert run_ab.main() == 0
     out_itt = json.loads(capsys.readouterr().out)
     assert out_itt["status"] == "OK"
-    assert out_itt["decision"]["itt_verified"] is True
+    assert out_itt["decision"]["itt_verified"] is False
+    assert not out_itt["decision"]["launch"]
 
 
 def test_check_ml_group_type_mismatch_mixed_tz_dsl_series_dos_bool_fillna_and_judge_edge_cases():
@@ -1580,7 +1595,10 @@ def test_named_metric_dependencies(tmp_path, scenario):
     cfg = tmp_path / "metrics.yaml"
     cfg.write_text(json.dumps({"allowed_tables": ["orders", "items", "daily"], "metrics": {"sales": metric}}))
     start, end = ("2026-01-20", "2026-01-21") if scenario.startswith("stale") else ("2026-01-01", "2026-01-02")
-    result = query_ro.run_metric(db, cfg, "sales", start, end)
+    log=tmp_path/"events"
+    result = query_ro.run_metric(db, cfg, "sales", start, end,evidence_log=log)
+    if scenario=="fanout":
+        assert json.loads(log.read_text())["reason"]=="JOIN_FANOUT"
     if scenario == "safe":
         assert result["rows"] == [{"value": 100}]
         return
@@ -1598,20 +1616,23 @@ def test_ab_requires_full_window(tmp_path, monkeypatch, capsys):
     df = pd.DataFrame([(i, v, 10 * (v == "B") + i % 5, int(i % 10 == 0)) for i, v in registry.items()],
                       columns=["id", "v", "amount", "bad"])
 
+    proof = None
     def decision(**kwargs):
         return run_ab.evaluate_ab(df, "id", "v", "A", "B", "amount", guardrail_col="bad",
-                                  guardrail_limit=.05, expected_assignments=registry, **kwargs)["decision"]
+                                  guardrail_limit=.05, expected_assignments=registry, registry=proof, **kwargs)["decision"]
 
     assert decision()["launch"] is False
     assert decision(window_days=7)["launch"] is False
     df["assigned_at"] = "2026-01-24T12:00:00Z"
     df["observed_until"] = "2026-01-31T12:00:00Z"
+    assert not decision(window_days=7)["launch"]
+    proof=df[["id","v","assigned_at"]].assign(amount_closed_at=df.observed_until,bad_closed_at=df.observed_until)
     assert decision(window_days=7)["launch"] is True
     assert decision(window_days=0)["launch"] is False
     assert decision(window_days=True)["launch"] is False
     registry_csv = tmp_path / "registry.csv"
     data_csv = tmp_path / "ab.csv"
-    df[["id", "v"]].to_csv(registry_csv, index=False)
+    proof.to_csv(registry_csv, index=False)
     for days, ready in [(7, True), (8, False)]:
         df.to_csv(data_csv, index=False)
         monkeypatch.setattr(sys, "argv", [
@@ -1627,3 +1648,951 @@ def test_ab_requires_full_window(tmp_path, monkeypatch, capsys):
     for late in ("2026-01-24T12:00:01Z", "2026-01-30T12:00:00Z", None, "invalid"):
         df.loc[999, "assigned_at"] = late
         assert decision(window_days=7)["launch"] is False
+
+
+
+WEEK = ("2026-08-24", "2026-08-31")
+
+
+def mutate(src, tmp_path, sql):
+    db = tmp_path / "copy.duckdb"
+    shutil.copy2(src, db)
+    with duckdb.connect(str(db)) as con:
+        con.execute(sql)
+    return db
+
+
+def reimport(db, folder):
+    folder.mkdir()
+    out = folder / "out.duckdb"
+    subprocess.run(
+        [
+            sys.executable,
+            ROOT / "scripts/ingest_and_profile.py",
+            "--files",
+            db,
+            "--out-db",
+            out,
+            "--out-profile",
+            folder / "profile.json",
+        ],
+        check=True,
+    )
+    return out
+
+
+def audit_week(db, reason=None, log=None, cli=False):
+    for key, value in zip(("orders", "revenue_net"), (208, 1479129)):
+        result = query_ro.run_metric(db, METRICS, key, *WEEK, evidence_log=log)
+        if cli:
+            run = subprocess.run(
+                [
+                    sys.executable,
+                    ROOT / "scripts/query_ro.py",
+                    "--db",
+                    db,
+                    "--metrics",
+                    METRICS,
+                    "--metric",
+                    key,
+                    "--start",
+                    WEEK[0],
+                    "--end",
+                    WEEK[1],
+                ],
+                capture_output=True,
+            )
+            assert json.loads(run.stdout)["status"] == result["status"]
+        if reason:
+            assert result["status"] == "BLOCKED" and "rows" not in result, result.get(
+                "rows"
+            )
+            assert reason in {x["code"] for x in result["preflight"]["failures"]}
+        else:
+            assert result["rows"] == [{"value": value}], result
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("is_sampled=false", None),
+        ("max_closed_date='2026-08-28'", "INCOMPLETE_WINDOW"),
+        (
+            'table_dates=json_merge_patch(table_dates,\'{"orders":"2026-08-28"}\')',
+            "INCOMPLETE_WINDOW",
+        ),
+        (
+            "max_closed_date='2026-08-28', table_dates=json_merge_patch(table_dates,'{\"orders\":\"2026-08-28\"}')",
+            "INCOMPLETE_WINDOW",
+        ),
+        ("table_dates='{}'", "MISSING_WATERMARKS"),
+        ("table_dates='broken'", "MISSING_WATERMARKS"),
+        ("is_sampled=true", "SAMPLED_DATA"),
+    ],
+)
+def test_snapshot_limits(sandbox_db, tmp_path, change, reason):
+    db = mutate(sandbox_db, tmp_path, "UPDATE _watermarks SET " + change)
+    cli = change.startswith("max_closed") and "," in change
+    audit_week(db, reason, cli=cli)
+    out = reimport(db, tmp_path / "first")
+    audit_week(out, reason, cli=cli)
+    if cli:
+        audit_week(reimport(out, tmp_path / "second"), reason)
+        assert (
+            query_ro.run_metric(out, METRICS, "orders", WEEK[0], "2026-08-29")["status"]
+            == "OK"
+        )
+
+
+TOP = """(SELECT order_id FROM orders JOIN users USING(user_id)
+ WHERE NOT is_test AND status IN ('paid','refunded') AND created_at >= '2026-08-24'
+ AND created_at < '2026-08-31' ORDER BY net_amount DESC LIMIT 1)"""
+DUP = "INSERT INTO orders SELECT * FROM orders WHERE order_id=" + TOP
+ORPHAN = "UPDATE orders SET user_id=999999 WHERE order_id=" + TOP
+
+
+@pytest.mark.parametrize(
+    "sql,reason",
+    [
+        (DUP, "DUPLICATE_KEY"),
+        (ORPHAN, "MISSING_PARENT"),
+        ("INSERT INTO users SELECT * FROM users LIMIT 1", "DUPLICATE_KEY"),
+        ("UPDATE orders SET user_id=NULL WHERE order_id=" + TOP, "MISSING_PARENT"),
+    ],
+)
+def test_integrity(sandbox_db, tmp_path, sql, reason):
+    db = mutate(sandbox_db, tmp_path, sql)
+    audit_week(db, reason, cli=sql == DUP)
+    if sql == DUP:
+        audit_week(reimport(db, tmp_path / "out"), reason, cli=True)
+
+
+def test_composite(sandbox_db, tmp_path):
+    db = mutate(
+        sandbox_db,
+        tmp_path,
+        "CREATE TABLE lines AS SELECT * FROM (VALUES (1,1,NULL),(1,2,NULL)) t(id,pos,guest)",
+    )
+    cfg = yaml.safe_load(METRICS.read_text())
+    checks = cfg["data_checks"]
+    checks["unique_keys"] = [dict(table="lines", columns=["id", "pos"])]
+    checks["relationships"] = [
+        dict(
+            table="lines",
+            column="guest",
+            parent="users",
+            key="user_id",
+            allow_null=True,
+        )
+    ]
+
+    def codes():
+        return [
+            f["code"]
+            for f in check_slice.check_slice(db, METRICS, *WEEK, config=cfg)["failures"]
+        ]
+
+    assert not codes()
+    with duckdb.connect(str(db)) as con:
+        con.execute("INSERT INTO lines VALUES (1,2,NULL)")
+    assert codes() == ["DUPLICATE_KEY"]
+    checks["unique_keys"][0]["columns"] = ["bad;"]
+    assert codes() == ["INVALID_RULE"]
+
+
+LOSS = "DELETE FROM orders WHERE created_at::date='2026-08-26'"
+DRIFT = "UPDATE orders SET net_amount=net_amount+1 WHERE order_id=" + TOP
+ENUM = "UPDATE orders SET status='chargeback' WHERE order_id=" + TOP
+
+
+@pytest.mark.parametrize(
+    "sql,reason",
+    [
+        (LOSS, "DAILY_MISMATCH"),
+        (DRIFT, "DAILY_MISMATCH"),
+        (
+            "UPDATE daily_metrics SET revenue_net=revenue_net+CASE WHEN date='2026-08-26' THEN 1 ELSE -1 END WHERE date IN ('2026-08-26','2026-08-27')",
+            "DAILY_MISMATCH",
+        ),
+        ("DELETE FROM daily_metrics WHERE date='2026-08-26'", "MISSING_CONTROL"),
+        (ENUM, "UNEXPECTED_ENUM"),
+    ],
+)
+def test_daily(sandbox_db, tmp_path, sql, reason):
+    db = mutate(sandbox_db, tmp_path, sql)
+    audit_week(db, reason, cli=sql == LOSS)
+    if sql == LOSS:
+        audit_week(reimport(db, tmp_path / "out"), reason, cli=True)
+
+
+def test_zero_and_holiday(sandbox_db, tmp_path):
+    db = mutate(
+        sandbox_db,
+        tmp_path,
+        LOSS
+        + ";UPDATE daily_metrics SET orders=0,revenue_net=0,buyers=0 WHERE date='2026-08-26'",
+    )
+    assert query_ro.run_metric(db, METRICS, "orders", *WEEK)["status"] == "OK"
+    with duckdb.connect(str(db)) as con:
+        con.execute("DELETE FROM daily_metrics WHERE date='2026-08-26'")
+    cfg = yaml.safe_load(METRICS.read_text())
+    cfg["data_checks"]["date_continuity"]["excluded_dates"] = ["2026-08-26"]
+    assert (
+        check_slice.check_slice(db, METRICS, *WEEK, "orders", config=cfg)["status"]
+        == "PASS"
+    )
+
+
+@pytest.mark.parametrize("mode", ["csv", "table", "sql", "direct"])
+def test_registry_dates(mode, tmp_path, monkeypatch, capsys):
+    df = pd.DataFrame(
+        {
+            "id": range(1000),
+            "v": ["A"] * 500 + ["B"] * 500,
+            "amount": [10 * (i >= 500) + i % 5 for i in range(1000)],
+            "bad": [int(i % 10 == 0) for i in range(1000)],
+            "assigned_at": "2026-01-24T12:00:00Z",
+            "observed_until": "2026-01-31T12:00:00Z",
+        }
+    )
+    reg = df[["id", "v", "assigned_at"]].copy()
+    reg["amount_closed_at"] = reg["bad_closed_at"] = df.observed_until
+    for stamp, bound, ready in [
+        ("2026-01-30T12:00:00Z", "12:00:00", False),
+        ("2026-01-24T15:00:00+03:00", "12:00:00", True),
+        ("2026-01-24T12:00:00Z", "11:59:59", False),
+    ]:
+        reg.loc[999, "assigned_at"] = stamp
+        reg.loc[999, "bad_closed_at"] = "2026-01-31T" + bound + "Z"
+        if mode == "direct":
+            res = run_ab.evaluate_ab(
+                df,
+                "id",
+                "v",
+                "A",
+                "B",
+                "amount",
+                guardrail_col="bad",
+                guardrail_limit=0.05,
+                expected_assignments=dict(zip(df.id, df.v)),
+                window_days=7,
+            )
+            assert not res["decision"]["launch"]
+            return
+        args = [
+            "run_ab.py",
+            "--unit-col",
+            "id",
+            "--variant-col",
+            "v",
+            "--primary-metric",
+            "amount",
+            "--guardrail-col",
+            "bad",
+            "--guardrail-limit",
+            "0.05",
+            "--window-days",
+            "7",
+        ]
+        if mode == "csv":
+            df.to_csv(tmp_path / "d.csv", index=False)
+            reg.to_csv(tmp_path / "r.csv", index=False)
+            args += [
+                "--csv",
+                str(tmp_path / "d.csv"),
+                "--itt-registry-csv",
+                str(tmp_path / "r.csv"),
+            ]
+        else:
+            db = tmp_path / "a.duckdb"
+            with duckdb.connect(str(db)) as con:
+                con.execute("CREATE OR REPLACE TABLE _watermarks AS SELECT false is_sampled")
+                con.execute("CREATE OR REPLACE TABLE orders AS SELECT * FROM df")
+                con.execute("CREATE OR REPLACE TABLE users AS SELECT * FROM reg")
+            args += [
+                "--db",
+                str(db),
+                "--metrics",
+                str(METRICS),
+                "--sql",
+                "SELECT * FROM orders",
+                "--itt-registry-" + mode,
+                "users" if mode == "table" else "SELECT * FROM users",
+            ]
+        monkeypatch.setattr(sys, "argv", args)
+        assert run_ab.main() == 0
+        decision = json.loads(capsys.readouterr().out)["decision"]
+        assert decision["launch"] is ready, decision
+
+
+@pytest.mark.parametrize(
+    "day,code",
+    [
+        (None, "MISSING_COLUMN"),
+        ("bad", "INVALID_TIMESTAMP"),
+        ("03", "TEMPORAL_OVERLAP"),
+        ("08", "TEMPORAL_OVERLAP"),
+        ("02", None),
+    ],
+)
+def test_label_time(day, code, tmp_path, monkeypatch, capsys):
+    train = pd.DataFrame({"timestamp": ["2026-01-01"]})
+    valid = pd.DataFrame({"timestamp": ["2026-01-03"]})
+    if day:
+        train["label_ready_at"] = "2026-01-" + day
+    train.to_csv(tmp_path / "t", index=False)
+    valid.to_csv(tmp_path / "v", index=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_ml.py",
+            "split-leaks",
+            "--train-csv",
+            str(tmp_path / "t"),
+            "--valid-csv",
+            str(tmp_path / "v"),
+        ],
+    )
+    check_ml.main()
+    for res in (
+        json.loads(capsys.readouterr().out),
+        check_ml.check_split_leaks(train, valid),
+    ):
+        if code:
+            assert res["status"] == "FAIL" and code in [
+                f["code"] for f in res["failures"]
+            ]
+        else:
+            assert res["status"] == "PASS"
+
+
+def test_revenue_identity(sandbox_db):
+    with duckdb.connect(str(sandbox_db), read_only=True) as con:
+        users, buyers, orders, revenue = con.execute("""
+            SELECT (SELECT count(*) FROM users WHERE NOT is_test),count(distinct user_id),count(*),sum(net_amount)
+            FROM orders JOIN users USING(user_id) WHERE NOT is_test AND status IN ('paid','refunded')
+            AND created_at>='2026-08-24' AND created_at<'2026-08-31'""").fetchone()
+    assert (buyers, orders, round(revenue)) == (201, 208, 1479129)
+    assert round(buyers * revenue / orders) == 1429351
+    formula = "U × (B/U) × (O/B) × (R/O)"
+    for name in ("templates/SKILL.md", "skill/SKILL.md"):
+        text = (ROOT / name).read_text()
+        assert formula in text
+        assert "U × (O/U) × (R/O)" in text
+
+    def product(u, b, o, r):
+        return u * (b / u) * (o / b) * (r / o) if u and b and o else None
+
+    assert product(users, buyers, orders, revenue) == pytest.approx(revenue)
+    assert product(8, 3, 3, 10) == pytest.approx(10)
+    assert product(8, 0, 0, 0) is None
+    assert orders * round(revenue / orders) != round(revenue)
+
+
+def test_mix_contributions():
+    base = {"A": (0.6, 0.1), "B": (0.3, 0.3), "gone": (0.1, 0.4)}
+    end = {"A": (0.3, 0.1), "B": (0.6, 0.3), "new": (0.1, 0.2)}
+    shared = base.keys() & end.keys()
+    mix = sum((end[k][0] - base[k][0]) * base[k][1] for k in shared)
+    within = sum(end[k][0] * (end[k][1] - base[k][1]) for k in shared)
+
+    def total(groups, keys):
+        return sum(groups[k][0] * groups[k][1] for k in keys)
+
+    delta = total(end, end) - total(base, base)
+    assert within == 0 and mix == pytest.approx(0.06)
+    assert delta == pytest.approx(
+        mix
+        + within
+        + total(end, end.keys() - shared)
+        - total(base, base.keys() - shared)
+    )
+
+
+def test_audit_events(sandbox_db, tmp_path):
+    log = tmp_path / "log"
+    for sql, reason in [
+        ("SELECT 1", None),
+        (DUP, "DUPLICATE_KEY"),
+        (ORPHAN, "MISSING_PARENT"),
+        (LOSS, "DAILY_MISMATCH"),
+        (ENUM, "UNEXPECTED_ENUM"),
+    ]:
+        audit_week(mutate(sandbox_db, tmp_path, sql), reason, log)
+    events = list(map(json.loads, log.read_text().splitlines()))
+    assert len(events) == 10
+    assert [e["metric"] for e in events] == ["orders", "revenue_net"] * 5
+    assert all(e["snapshot"] and e["version"] and "rows" not in e for e in events)
+    assert all(e["reason"] and not e.get("sql") for e in events[2:])
+    assert "chargeback" not in log.read_text()
+    query_ro.run_month_metric(
+        sandbox_db, METRICS, "orders", "bad@secret", evidence_log=log
+    )
+    assert json.loads(log.read_text().splitlines()[-1])["reason"] == "INVALID_MONTH"
+    assert "bad@secret" not in log.read_text()
+
+
+def test_install_docs():
+    readme = (ROOT / "README.md").read_text()
+    assert "herdr-skills/analytics-llm/ai-analytics-agent" in readme
+    for name in ("BLUEPRINT", "ab-experiment", "ml-guardrails"):
+        assert (ROOT / "skill/references" / (name + ".md")).is_file()
+
+
+def test_multi_input_dates(tmp_path):
+    files = []
+    for i, (table, closed) in enumerate(
+        [("Order Facts", "2026-01-03"), ("visits", "2026-01-06")]
+    ):
+        db = tmp_path / f"in{i}.duckdb"
+        files.append(db)
+        with duckdb.connect(str(db)) as con:
+            con.execute(
+                f"""CREATE TABLE "{table}" AS SELECT DATE '2026-01-01'+i::int d FROM range(5) t(i)"""
+            )
+            con.execute(
+                "CREATE TABLE _watermarks AS SELECT ? max_closed_date, ? table_dates, false is_sampled",
+                ["2026-01-04" if i else "2026-01-06", json.dumps({table: closed})],
+            )
+    out = tmp_path / "output"
+    out.mkdir()
+    subprocess.run(
+        [
+            sys.executable,
+            ROOT / "scripts/ingest_and_profile.py",
+            "--files",
+            *files,
+            "--out-db",
+            out / "db.duckdb",
+            "--out-profile",
+            out / "p.json",
+        ],
+        check=True,
+    )
+    profile = json.loads((out / "p.json").read_text())
+    with duckdb.connect(str(out / "db.duckdb"), read_only=True) as con:
+        global_day, raw = con.execute(
+            "SELECT max_closed_date,table_dates FROM _watermarks"
+        ).fetchone()
+    assert str(global_day) == profile["suggested_max_closed_date"] == "2026-01-04"
+    dates = json.loads(raw)
+    assert dates == {
+        k: t["suggested_max_closed_date"] for k, t in profile["tables"].items()
+    }
+    assert dates == {
+        ingest_and_profile._sanitize_table_name("Order Facts"): "2026-01-03",
+        "visits": "2026-01-05",
+    }
+
+
+def test_conflicting_dates():
+    df = pd.DataFrame(
+        {"id": range(1000), "v": ["A"] * 500 + ["B"] * 500, "m": range(1000)}
+    )
+    registry = df.assign(assigned_at="2026-01-01")
+    bad = pd.concat([registry, registry.iloc[:1].assign(assigned_at="2026-01-02")])
+    assert (
+        run_ab.evaluate_ab(df, "id", "v", "A", "B", "m", registry=bad)["code"]
+        == "REGISTRY_CONFLICT"
+    )
+
+
+@pytest.mark.parametrize(
+    "target", ["db", "yaml", "symlink", "hardlink", "profile", "export"]
+)
+def test_log_path(sandbox_db, tmp_path, target):
+    import os
+
+    db = tmp_path / "snap.duckdb"
+    cfg = tmp_path / "metrics.yaml"
+    profile = tmp_path / "profile.json"
+    shutil.copyfile(sandbox_db, db)
+    shutil.copyfile(METRICS, cfg)
+    profile.write_text('{"tables":{"orders":{}}}')
+    log = tmp_path / "log"
+    if target == "symlink":
+        log.symlink_to(cfg)
+    if target == "hardlink":
+        os.link(cfg, log)
+    before = [p.read_bytes() for p in (db, cfg, profile)]
+    if target == "db":
+        result = query_ro.run_month_metric(
+            db, cfg, "orders", "invalid", evidence_log=db
+        )
+    elif target in ("profile", "export"):
+        result = query_ro.run_query(
+            db,
+            None,
+            "SELECT 1",
+            profile_path=profile,
+            evidence_log=profile if target == "profile" else log,
+            out_csv=log,
+        )
+    else:
+        result = query_ro.run_metric(
+            db, cfg, "orders", *WEEK, evidence_log=cfg if target == "yaml" else log
+        )
+    assert [p.read_bytes() == v for p, v in zip((db, cfg, profile), before)] == [
+        True
+    ] * 3
+    assert result.get("code") == "IO_PATH_COLLISION" and "rows" not in result
+    assert not (target == "export" and log.exists())
+
+
+@pytest.mark.parametrize(
+    "change", ["ok", "units", "experiment", "zero", "nan", "ratio", "inf", "threshold"]
+)
+def test_proof_conflict(change):
+    df = pd.DataFrame(
+        {
+            "id": range(1000),
+            "v": ["A"] * 500 + ["B"] * 500,
+            "amount": [10 * (i >= 500) + i % 5 for i in range(1000)],
+            "bad": [int(i % 10 == 0) for i in range(1000)],
+            "assigned_at": "2026-01-24",
+            "observed_until": "2026-01-31",
+            "experiment_id": "x",
+        }
+    )
+    proof = df[["id", "v", "assigned_at", "experiment_id"]].assign(
+        amount_closed_at=df.observed_until, bad_closed_at=df.observed_until
+    )
+    args = {}
+    if change == "units":
+        args["expected_units"] = set(range(1001))
+    if change == "experiment":
+        proof["experiment_id"] = "y"
+    if change in ("zero", "nan", "threshold"):
+        args["srm_alpha"] = {"zero": 0, "nan": float("nan"), "threshold": 1}[change]
+    if change in ("ratio", "inf"):
+        args["expected_ratio"] = (0.5, float("inf") if change == "inf" else -0.5)
+    result = run_ab.evaluate_ab(
+        df,
+        "id",
+        "v",
+        "A",
+        "B",
+        "amount",
+        guardrail_col="bad",
+        guardrail_limit=0.05,
+        registry=proof,
+        window_days=7,
+        **args,
+    )
+    if change == "ok":
+        assert result["decision"]["launch"]
+    else:
+        assert result.get("code") in (
+            "ITT_VIOLATION",
+            "REGISTRY_CONFLICT",
+            "INVALID_SRM",
+        ), result.get("decision")
+
+
+def test_csv_identity(tmp_path, monkeypatch, capsys):
+    df = pd.DataFrame(
+        {
+            "user_id": ["001", "2", "3", "4"],
+            "variant": ["A", "A", "B", "B"],
+            "m": [1, 2, 3, 4],
+        }
+    )
+    df.to_csv(tmp_path / "d", index=False)
+    df.loc[0, "user_id"] = "1"
+    df.to_csv(tmp_path / "r", index=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_ab.py",
+            "--csv",
+            str(tmp_path / "d"),
+            "--itt-registry-csv",
+            str(tmp_path / "r"),
+            "--primary-metric",
+            "m",
+        ],
+    )
+    run_ab.main()
+    assert json.loads(capsys.readouterr().out).get("code") == "ITT_VIOLATION"
+
+
+@pytest.mark.parametrize(
+    "event,ready,code",
+    [
+        ("2026-01-01", 1767830400, "INVALID_TIMESTAMP"),
+        ("2026-01-01", 1767830400000, "INVALID_TIMESTAMP"),
+        ("2026-01-01", 20260101.0, "INVALID_TIMESTAMP"),
+        ("2026-01-10", "2026-01-01", "LABEL_BEFORE_EVENT"),
+        ("2026-01-01", "2026-01-01", None),
+        ("2026-01-01", 20260102, None),
+    ],
+)
+def test_ml_clock(event, ready, code, tmp_path, monkeypatch, capsys):
+    tr = pd.DataFrame({"timestamp": [event], "label_ready_at": [ready]})
+    va = pd.DataFrame({"timestamp": ["2026-01-03"]})
+    tr.to_csv(tmp_path / "t", index=False)
+    va.to_csv(tmp_path / "v", index=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "check_ml.py",
+            "split-leaks",
+            "--train-csv",
+            str(tmp_path / "t"),
+            "--valid-csv",
+            str(tmp_path / "v"),
+        ],
+    )
+    check_ml.main()
+    for r in [check_ml.check_split_leaks(tr, va), json.loads(capsys.readouterr().out)]:
+        if code:
+            assert code in {x["code"] for x in r["failures"]}
+        else:
+            assert r["status"] == "PASS"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ALTER TABLE _watermarks DROP is_sampled",
+        "UPDATE _watermarks SET is_sampled=NULL",
+        "ALTER TABLE _watermarks ALTER is_sampled TYPE VARCHAR",
+    ],
+)
+def test_unknown_sampling(sandbox_db, tmp_path, change):
+    db = mutate(sandbox_db, tmp_path, change)
+    with duckdb.connect(":memory:") as con, pytest.raises(
+        ValueError, match="is_sampled"
+    ):
+        ingest_and_profile._ingest_local_file(con, db, [])
+
+
+@pytest.mark.parametrize("name", ["_WATERMARKS", "supply_close"])
+def test_source_history(sandbox_db, tmp_path, name):
+    db = mutate(
+        sandbox_db,
+        tmp_path,
+        f"UPDATE _watermarks SET source_name='batch_a',is_sampled=true; ALTER TABLE _watermarks RENAME TO {name}",
+    )
+    out = tmp_path / "result.duckdb"
+    profile = tmp_path / "p.json"
+    args = [] if name.startswith("_") else ["--watermark-table", name]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            ROOT / "scripts/ingest_and_profile.py",
+            "--files",
+            db,
+            "--out-db",
+            out,
+            "--out-profile",
+            profile,
+            *args,
+        ]
+    )
+    assert proc.returncode == 0
+    audit_week(out, "SAMPLED_DATA")
+    with duckdb.connect(str(out), read_only=True) as con:
+        sources = json.loads(
+            con.execute("SELECT source_limits FROM _watermarks").fetchone()[0]
+        )
+    assert sources == json.loads(profile.read_text())["snapshot_limits"]
+    assert sources[0]["sources"][0]["name"] == "batch_a"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_publish_error(tmp_path, monkeypatch, existing):
+    csv = tmp_path / "orders.csv"
+    csv.write_text("order_id\n1\n")
+    db = tmp_path / "out.duckdb"
+    profile = tmp_path / "out.json"
+    if existing:
+        db.write_bytes(b"original")
+        profile.write_text("old")
+    replace = ingest_and_profile.os.replace
+
+    def fail(src, dst):
+        if dst == profile:
+            raise OSError("simulated")
+        replace(src, dst)
+
+    monkeypatch.setattr(ingest_and_profile.os, "replace", fail)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "ingest_and_profile.py",
+            "--files",
+            str(csv),
+            "--out-db",
+            str(db),
+            "--out-profile",
+            str(profile),
+        ],
+    )
+    assert ingest_and_profile.main() == 2
+    assert db.exists() == profile.exists() == existing
+    if existing:
+        assert db.read_bytes() == b"original" and profile.read_text() == "old"
+
+
+@pytest.mark.parametrize(
+    "sql,metric,expected",
+    [
+        ("SELECT 1", "active_users", 201),
+        (LOSS, "active_users", "DAILY_MISMATCH"),
+        (
+            'UPDATE _watermarks SET table_dates=json_merge_patch(table_dates,\'{"daily_metrics":"2026-08-28"}\')',
+            "orders",
+            "INCOMPLETE_WINDOW",
+        ),
+        (
+            "UPDATE _watermarks SET table_dates=json_merge_patch(table_dates,'{\"daily_metrics\":null}')",
+            "orders",
+            "MISSING_WATERMARKS",
+        ),
+        (
+            "UPDATE orders SET net_amount=NULL WHERE order_id=" + TOP,
+            "revenue_net",
+            "NULL_KEYS",
+        ),
+    ],
+)
+def test_financial_coverage(sandbox_db, tmp_path, sql, metric, expected):
+    result = query_ro.run_metric(
+        mutate(sandbox_db, tmp_path, sql), METRICS, metric, *WEEK
+    )
+    if isinstance(expected, str):
+        assert expected in {f["code"] for f in result["preflight"]["failures"]}
+        assert "rows" not in result
+    else:
+        assert result["rows"] == [{"value": expected}]
+
+
+def test_day_zero(sandbox_db, tmp_path):
+    db = mutate(
+        sandbox_db,
+        tmp_path,
+        LOSS
+        + ";UPDATE daily_metrics SET orders=0,revenue_net=0,buyers=0 WHERE date='2026-08-26'",
+    )
+    for key in ("orders", "revenue_net", "active_users"):
+        r = query_ro.run_metric(db, METRICS, key, "2026-08-26", "2026-08-27")
+        assert r["rows"] == [{"value": 0}]
+    with duckdb.connect(str(db)) as con:
+        con.execute("DELETE FROM daily_metrics WHERE date='2026-08-26'")
+    r = query_ro.run_metric(db, METRICS, "revenue_net", "2026-08-26", "2026-08-27")
+    assert r["status"] == "BLOCKED" and "rows" not in r
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "UPDATE users SET is_test=NULL WHERE user_id=(SELECT user_id FROM orders WHERE order_id="
+        + TOP
+        + ")",
+        "UPDATE orders SET net_amount=NULL WHERE order_id=" + TOP,
+    ],
+)
+def test_template_nulls(sandbox_db, tmp_path, sql):
+    db = mutate(
+        sandbox_db,
+        tmp_path,
+        'UPDATE _watermarks SET table_dates=json_merge_patch(table_dates,\'{"users":"2026-08-30","daily_metrics":"2026-08-30"}\')',
+    )
+    template = ROOT / "templates/metrics.yaml"
+    assert query_ro.run_metric(db, template, "net_revenue", *WEEK)["status"] == "OK"
+    with duckdb.connect(str(db)) as con:
+        con.execute(sql)
+    r = query_ro.run_metric(db, template, "net_revenue", *WEEK)
+    assert "NULL_KEYS" in {f["code"] for f in r["preflight"]["failures"]}
+
+
+def test_review_docs(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["run_ab.py", "--help"])
+    with pytest.raises(SystemExit):
+        run_ab.main()
+    help_text = capsys.readouterr().out
+    assert "assigned_at" in help_text and "_closed_at" in help_text
+    assert (
+        "NULL"
+        in (ROOT / "skill/SKILL.md").read_text().split("При `OK`")[1].split("\n")[0]
+    )
+
+
+@pytest.mark.parametrize("option", ["--out-csv", "--evidence-log", "temp"])
+def test_sql_input_protected(tmp_path, sandbox_db, monkeypatch, option):
+    import os
+
+    sql = tmp_path / "query.sql"
+    sql.write_text("SELECT 1")
+    out = tmp_path / "out.csv"
+    if option == "temp":
+        (tmp_path / f".out.csv.tmp.{os.getpid()}").symlink_to(sql)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "query_ro.py",
+            "--db",
+            str(sandbox_db),
+            "--metrics",
+            str(METRICS),
+            "--sql-file",
+            str(sql),
+            "--out-csv" if option == "temp" else option,
+            str(out if option == "temp" else sql),
+        ],
+    )
+    rc = query_ro.main()
+    assert sql.read_text() == "SELECT 1"
+    assert rc == (0 if option == "temp" else 2)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE _watermarks SET is_sampled=NULL",
+        "UPDATE _watermarks SET is_sampled=true; ALTER TABLE _watermarks RENAME TO _WATERMARKS",
+    ],
+)
+def test_ab_unknown_source(sandbox_db, tmp_path, change, monkeypatch, capsys):
+    db = mutate(sandbox_db, tmp_path, change)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_ab.py",
+            "--db",
+            str(db),
+            "--metrics",
+            str(METRICS),
+            "--sql",
+            "SELECT * FROM orders",
+            "--primary-metric",
+            "net_amount",
+        ],
+    )
+    run_ab.main()
+    assert json.loads(capsys.readouterr().out).get("code") in {
+        "SAMPLED_DATA",
+        "MISSING_WATERMARKS",
+    }
+
+
+def test_nested_sample(sandbox_db, tmp_path):
+    db = mutate(sandbox_db, tmp_path, "UPDATE _watermarks SET is_sampled=true")
+    out = reimport(db, tmp_path / "one")
+    with duckdb.connect(str(out)) as con:
+        con.execute("UPDATE _watermarks SET is_sampled=false")
+    audit_week(reimport(out, tmp_path / "two"), "SAMPLED_DATA")
+
+
+def test_wal_collision(tmp_path):
+    with pytest.raises(ValueError):
+        ingest_and_profile._validate_no_io_collision(
+            [], tmp_path / "shop.duckdb", tmp_path / "shop.duckdb.wal"
+        )
+
+
+def test_buyer_change(sandbox_db, tmp_path):
+    db = mutate(
+        sandbox_db,
+        tmp_path,
+        """UPDATE orders SET user_id=(SELECT min(user_id) FROM users WHERE NOT is_test)
+        WHERE created_at::date='2026-08-26' AND user_id IN (SELECT user_id FROM users WHERE NOT is_test)""",
+    )
+    r = query_ro.run_metric(db, METRICS, "active_users", *WEEK)
+    assert r["status"] == "BLOCKED" and any(
+        f["code"] == "DAILY_MISMATCH" for f in r["preflight"]["failures"]
+    )
+
+
+def test_template_history(sandbox_db, tmp_path):
+    db = mutate(
+        sandbox_db,
+        tmp_path,
+        """UPDATE _watermarks SET table_dates=json_merge_patch(table_dates,'{"users":"2026-08-30"}');
+    ALTER TABLE daily_metrics ADD paid_orders BIGINT;
+    ALTER TABLE daily_metrics ADD paid_revenue DOUBLE;
+    UPDATE daily_metrics d SET paid_orders=x.qty,paid_revenue=x.amt FROM (
+    SELECT created_at::date day_key,count(*) qty,round(sum(net_amount),2) amt FROM orders JOIN users USING(user_id)
+    WHERE status='paid' AND NOT is_test GROUP BY 1) x WHERE x.day_key=d.date""",
+    )
+    for key in ("active_users", "net_revenue"):
+        r = query_ro.run_metric(
+            db, ROOT / "templates/metrics.yaml", key, "2026-07-01", "2026-08-01"
+        )
+        assert r["status"] == "OK", r["preflight"]["failures"]
+
+
+def test_ml_slash():
+    train = pd.DataFrame(
+        {"timestamp": ["2026-01-01"], "label_ready_at": ["01/08/2026"]}
+    )
+    valid = pd.DataFrame({"timestamp": ["2026-02-01"]})
+    assert check_ml.check_split_leaks(train, valid)["status"] == "FAIL"
+
+
+def test_tampered_flag(sandbox_db, tmp_path):
+    db = mutate(sandbox_db, tmp_path, "UPDATE _watermarks SET is_sampled=NULL")
+    audit_week(db, "MISSING_WATERMARKS")
+
+
+@pytest.mark.parametrize(
+    "tables,expected",
+    [
+        ({"_watermarks": True}, "MISSING_WATERMARKS"),
+        ({"supply_close": False}, "launch"),
+        ({"_watermarks": True, "supply_close": False}, "MISSING_WATERMARKS"),
+        ({}, "MISSING_WATERMARKS"),
+    ],
+)
+def test_ab_registry_watermark_contract(
+    tmp_path, monkeypatch, capsys, tables, expected
+):
+    db = tmp_path / "ab.duckdb"
+    contract = tmp_path / "metrics.yaml"
+    contract.write_text(
+        "allowed_tables: [ab, reg]\ndata_checks: {watermark_table: supply_close}\n"
+    )
+    with duckdb.connect(str(db)) as con:
+        for name, sampled in tables.items():
+            con.execute(f"CREATE TABLE {name} AS SELECT ? AS is_sampled", [sampled])
+        con.execute("""CREATE TABLE ab AS SELECT i user_id, if(i<500,'A','B') variant,
+                    i%5+if(i<500,0,10) m, (i%10=0)::int bad, '2026-01-01' assigned_at,
+                    '2026-01-08' observed_until FROM range(1000) t(i)""")
+        con.execute("""CREATE TABLE reg AS SELECT user_id,variant,assigned_at,
+                    observed_until m_closed_at,observed_until bad_closed_at FROM ab""")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_ab.py",
+            "--db",
+            str(db),
+            "--metrics",
+            str(contract),
+            "--sql",
+            "SELECT * FROM ab",
+            "--itt-registry-table",
+            "reg",
+            "--primary-metric",
+            "m",
+            "--guardrail-col",
+            "bad",
+            "--guardrail-limit",
+            "0.05",
+            "--window-days",
+            "7",
+        ],
+    )
+    rc = run_ab.main()
+    out = json.loads(capsys.readouterr().out)
+    if expected == "launch":
+        assert rc == 0 and out["decision"]["launch"]
+    else:
+        assert rc == 2 and out.get("code") == expected, out.get("decision")

@@ -26,6 +26,7 @@ import duckdb
 import yaml
 import sqlglot
 from sqlglot import exp
+from _sampling import read_flags
 from sqlglot.optimizer.scope import traverse_scope
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -86,6 +87,134 @@ def _check_table_dates(
         elif table_dates[table] < last_included_d:
             failures.append({"code": "INCOMPLETE_WINDOW", "detail": f"{table} closed through {table_dates[table]}, need {last_included_d}"})
     return {k: str(d) for k, d in table_dates.items()}
+
+
+def _integrity(con, checks, failures):
+    for kind in ("unique_keys", "relationships"):
+        for rule in checks.get(kind, []):
+            try:
+                table = _safe_ident(rule["table"])
+                if kind == "unique_keys":
+                    if not isinstance(rule["columns"], list) or not rule["columns"]:
+                        raise ValueError
+                    keys = ", ".join(map(_safe_ident, rule["columns"]))
+                    label = f"{table} ({keys})"
+                    code = "DUPLICATE_KEY"
+                    sql = f"SELECT count(*) FROM (SELECT {keys} FROM {table} GROUP BY {keys} HAVING count(*)>1)"
+                else:
+                    col, parent, key = map(
+                        _safe_ident, (rule["column"], rule["parent"], rule["key"])
+                    )
+                    label = f"{table}.{col} -> {parent}.{key}"
+                    code = "MISSING_PARENT"
+                    sql = f"SELECT count(*) FROM {table} c ANTI JOIN {parent} p ON c.{col}=p.{key}"
+                    if rule.get("allow_null") is True:
+                        sql += f" WHERE c.{col} IS NOT NULL"
+                count = con.execute(sql).fetchone()[0]
+                if count:
+                    failures.append({"code": code, "detail": label, "count": count})
+            except (KeyError, ValueError, TypeError, duckdb.Error):
+                failures.append({"code": "INVALID_RULE", "detail": kind})
+                return
+
+
+def _daily(con, cfg, rule, metric, version, tree, start, end, failures):
+    from query_ro import validate_sql_ast
+
+    try:
+        if metric is None:
+            # Only opt in for a control covering all rows of the declared table.
+            table = _safe_ident(rule["slice_table"])
+            source = _safe_ident(rule["alias"])
+            date_field = _safe_ident(rule["timestamp"])
+            tree = sqlglot.parse_one(
+                f"SELECT * FROM {table} AS {source} "
+                f"WHERE {source}.{date_field} >= DATE ':start' "
+                f"AND {source}.{date_field} < DATE ':end'",
+                read="duckdb",
+            )
+        elif version not in rule["versions"][metric] or not isinstance(tree, exp.Select):
+            raise ValueError
+        dc = cfg["data_checks"]["date_continuity"]
+        columns = rule.get("control_columns", {}).get(metric, {}).get(version, rule)
+        control, day, n, total, alias, stamp, amount = map(
+            _safe_ident,
+            (
+                dc["table"],
+                dc["date_column"],
+                columns["count_column"],
+                columns["sum_column"],
+                rule["alias"],
+                rule["timestamp"],
+                rule["amount"],
+            ),
+        )
+        scale = rule["decimals"]
+        if (
+            not isinstance(scale, int)
+            or isinstance(scale, bool)
+            or not 0 <= scale <= 10
+        ):
+            raise ValueError
+        # Keep the selected version's joins and predicates, before report rounding.
+        projection = f"CAST({alias}.{stamp} AS DATE) AS d, count(*) AS qty"
+        reference_extra = mismatch_extra = ""
+        sums = rule.get("additional_sums", {})
+        if not isinstance(sums, dict):
+            raise ValueError
+        pairs = [(amount, total)] + [
+            (_safe_ident(field), _safe_ident(column)) for field, column in sums.items()
+        ]
+        for index, (field, column) in enumerate(pairs):
+            # SUM ignores NULL, including a missing value that used to be zero.
+            name = f"amount_{index}"
+            source = f"{alias}.{field}"
+            projection += (
+                f", CASE WHEN count({source}) = count(*) THEN "
+                f"round(sum({source}),{scale}) END AS {name}"
+            )
+            reference_extra += f", {column} AS {name}"
+            mismatch_extra += (
+                f" OR r.{name} IS NULL OR r.{name} IS DISTINCT FROM "
+                f"CASE WHEN a.d IS NULL THEN 0 ELSE a.{name} END"
+            )
+        if metric in rule.get("distinct_counts", {}):
+            distinct = rule["distinct_counts"][metric]
+            field = _safe_ident(distinct["field"])
+            column = _safe_ident(distinct["column"])
+            projection += f", count(distinct {alias}.{field}) as people"
+            reference_extra += f", {column} as people"
+            mismatch_extra += " OR r.people IS DISTINCT FROM coalesce(a.people,0)"
+        daily = (
+            tree.select(
+                *sqlglot.parse_one("SELECT " + projection, read="duckdb").expressions,
+                append=False,
+                dialect="duckdb",
+            )
+            .group_by("1")
+            .sql(dialect="duckdb")
+        )
+        daily = daily.replace("':start'", f"'{start}'").replace("':end'", f"'{end}'")
+        if not validate_sql_ast(daily, set(cfg["allowed_tables"]))[0]:
+            raise ValueError
+        count = con.execute(
+            f"""
+            WITH actual AS ({daily}), reference AS (
+                SELECT {day}::date d, {n} qty, count(*) OVER (PARTITION BY {day}::date) copies {reference_extra}
+                FROM {control} WHERE {day}>=? AND {day}<?
+            )
+            SELECT count(*) FROM actual a FULL JOIN reference r USING(d)
+            WHERE r.d IS NULL OR r.copies<>1 OR r.qty IS DISTINCT FROM coalesce(a.qty,0)
+               {mismatch_extra}
+        """,
+            [start, end],
+        ).fetchone()[0]
+        if count:
+            failures.append(
+                {"code": "DAILY_MISMATCH", "count": count, "detail": dc["table"]}
+            )
+    except (ValueError, KeyError, TypeError, duckdb.Error, sqlglot.errors.SqlglotError):
+        failures.append({"code": "INVALID_RULE", "detail": "daily_reconciliation"})
 
 
 def check_slice(
@@ -198,6 +327,18 @@ def check_slice(
         apply_session_timezone(con, cfg.get("timezone"))
         checks = cfg.get("data_checks", {})
 
+        rule = checks.get("daily_reconciliation")
+        reconcile = bool(rule and metric_name in rule.get("versions", {}))
+        if rule and metric_name is None and "slice_table" in rule:
+            table = rule["slice_table"]
+            if not isinstance(table, str) or not IDENT_RE.fullmatch(table) or table not in cfg.get("allowed_tables", []):
+                failures.append({"code": "INVALID_RULE", "detail": "daily_reconciliation.slice_table"})
+            else:
+                required_tables.add(table)
+                reconcile = True
+        if reconcile and checks.get("date_continuity"):
+            required_tables.add(checks["date_continuity"]["table"])
+
         # 2. Check _watermarks (freshness + sampling)
         wm_table = checks.get("watermark_table", "_watermarks")
         wm_ident = _safe_ident(wm_table)
@@ -205,6 +346,13 @@ def check_slice(
         if wm_table not in existing_tables:
             failures.append({"code": "MISSING_WATERMARKS", "detail": f"Table '{wm_table}' not found in {db_path.name}"})
         else:
+            try:
+                if read_flags(con, wm_ident, source_name):
+                    failures.append({"code":"SAMPLED_DATA","detail":"A source is sampled"})
+            except (TypeError, ValueError):
+                failures.append({"code":"MISSING_WATERMARKS","detail":"Missing or invalid sampling evidence"})
+                info["status"]="FAIL"
+                return info
             if required_tables:
                 info["table_dates"] = _check_table_dates(
                     con, wm_ident, source_name, required_tables, existing_tables, last_included_d, failures
@@ -248,12 +396,6 @@ def check_slice(
                         "code": "INCOMPLETE_WINDOW",
                         "detail": f"Source '{src}' is closed only through {max_closed}, but requested [{start_d}, {end_d}) needs through {last_included_d}",
                     })
-                if bool(is_sampled):
-                    failures.append({
-                        "code": "SAMPLED_DATA",
-                        "detail": f"Source '{src}' is flagged as sampled (is_sampled=true)",
-                    })
-
         # 3. Check date continuity in daily table
         dc = checks.get("date_continuity")
         if dc:
@@ -266,17 +408,20 @@ def check_slice(
             else:
                 t_ident = _safe_ident(dc_tbl)
                 c_ident = _safe_ident(dc["date_column"])
-                actual_days = con.execute(
-                    f"SELECT COUNT(DISTINCT CAST({c_ident} AS DATE)) FROM {t_ident} "
+                excluded={_parse_date(str(d)) for d in dc.get("excluded_dates",[])}
+                expected_days-=sum(start_d<=d<end_d for d in excluded)
+                days=con.execute(
+                    f"SELECT DISTINCT CAST({c_ident} AS DATE) FROM {t_ident} "
                     f"WHERE CAST({c_ident} AS DATE) >= ? AND CAST({c_ident} AS DATE) < ?",
-                    [start_d, end_d],
-                ).fetchone()[0]
+                    [start_d,end_d]).fetchall()
+                actual_days=sum(day not in excluded for day, in days)
                 if actual_days < expected_days:
                     failures.append({
                         "code": "MISSING_DAYS",
                         "detail": f"Table '{dc_tbl}' has {actual_days} distinct days in [{start_d}, {end_d}), expected {expected_days}",
                     })
 
+        _integrity(con, checks, failures)
         # 4. Check non-null keys
         for spec in checks.get("non_null_keys", []):
             tbl = spec["table"]
@@ -313,6 +458,16 @@ def check_slice(
                     "code": "UNEXPECTED_ENUM",
                     "detail": f"{tbl}.{col} has undocumented value(s): {unexpected}. Update metrics.yaml before calculating.",
                 })
+
+        if reconcile:
+            if not dc or dc["table"] not in existing_tables or any(f["code"]=="MISSING_DAYS" for f in failures):
+                failures.append({"code":"MISSING_CONTROL","detail":"Daily control unavailable"})
+            elif not failures:
+                version = info["metric_version"]["version"] if metric_name is not None else None
+                _daily(con, cfg, rule, metric_name, version, tree if metric_name is not None else None,
+                       start_d, end_d, failures)
+                if not failures:
+                    info["check_scopes"]["daily_sums"] = [rule["amount"], *rule.get("additional_sums", {})]
     finally:
         if connection is None:
             con.close()

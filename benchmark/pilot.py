@@ -27,7 +27,7 @@ MAX_TURNS = 7
 CHECKED_METRIC_TOOLS = ("run_metric", "run_month_metric")
 SQL_TOOLS = ("query_ro", *CHECKED_METRIC_TOOLS)
 TOOLS = (
-    ("check_slice", "Check data completeness and metric version over [start, end).", {"metric": str, "start": str, "end": str}, ()),
+    ("check_slice", "Check [start, end). Omit metric for a general slice. Inspect check_scopes for coverage.", {"metric": str, "start": str, "end": str}, ("metric",)),
     ("query_ro", "Execute one read-only DuckDB SELECT. Set base_table for a join audit.", {"sql": str, "base_table": str}, ("base_table",)),
     (
         "run_metric",
@@ -39,7 +39,7 @@ TOOLS = (
 )
 
 
-def tool_definitions():
+def tool_definitions(*, include_metric=False):
     return [
         {"type": "function", "function": {
             "name": name, "description": description,
@@ -50,11 +50,11 @@ def tool_definitions():
                 "additionalProperties": False,
             },
         }}
-        for name, description, fields, optional in TOOLS if name != "run_metric"
+        for name, description, fields, optional in TOOLS if include_metric or name != "run_metric"
     ]
 
 
-def call_tool(name, args, db, *, metrics=METRICS, max_rows=15):
+def call_tool(name, args, db, *, metrics=METRICS, max_rows=15, ab_options=()):
     definitions = {tool: (fields, optional) for tool, _, fields, optional in TOOLS}
     if name not in definitions or not isinstance(args, dict):
         return {"status": "ERROR", "reason": "Unknown or malformed tool call"}
@@ -70,6 +70,7 @@ def call_tool(name, args, db, *, metrics=METRICS, max_rows=15):
         args_cli += [
             "--primary-metric", "net_amount", "--itt-registry-table", "experiment_assignments",
             "--itt-experiment-id", "exp_checkout_v2",
+            *ab_options,
         ]
     command = ["uv", "run", "--offline", "--python", "3.13", str(ROOT / f"scripts/{script}.py"),
                "--db", str(db), "--metrics", str(metrics), *args_cli]
@@ -204,11 +205,11 @@ def verify(cases, fixtures):
         print(f"OK {case['id']}")
 
 
-def request_model(model, messages, port, *, tools=None, max_tokens=650):
+def request_model(model, messages, port, *, tools=None, max_tokens=650, options=None):
     body = {
         "model": model, "messages": messages, "tools": tool_definitions() if tools is None else tools,
         "stream": False, "think": False,
-        "options": {"temperature": 0, "seed": 42, "num_ctx": 8192, "num_predict": max_tokens},
+        "options": {"temperature": 0, "seed": 42, "num_ctx": 8192, "num_predict": max_tokens, **(options or {})},
     }
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/api/chat", json.dumps(body).encode(),

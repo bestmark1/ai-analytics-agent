@@ -39,6 +39,8 @@ from urllib.parse import urlparse
 import duckdb
 import numpy as np
 import pandas as pd
+import secrets
+from _sampling import sampled
 
 SAFE_TABLE_RE = re.compile(r"[^A-Za-z0-9_]+")
 SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -171,11 +173,49 @@ def _load_env_file(env_path: Path) -> dict[str, str]:
 SAFE_NA_VALUES = ["", "NULL", "null", "NaN", "nan", "N/A", "n/a", "#N/A"]
 
 
+def _snapshot_limits(src, tables, watermark):
+    rows = src.execute(f"SELECT * FROM {_quote_ident(watermark)}")
+    names = [c[0].lower() for c in rows.description]
+    records = [dict(zip(names, row)) for row in rows.fetchall()]
+    if not records or any(not isinstance(r.get("is_sampled"), bool) for r in records):
+        raise ValueError("Require a boolean is_sampled in every watermark row")
+    dates = {t: [] for t in tables}
+    global_dates = []
+    sources = []
+    for row in records:
+        try:
+            bound = date.fromisoformat(str(row.get("max_closed_date")))
+            mapping = json.loads(row.get("table_dates"))
+            if not isinstance(mapping, dict):
+                raise ValueError
+        except (ValueError, TypeError):
+            bound, mapping = None, {}
+        global_dates.append(bound)
+        source = {"name": row.get("source_name"), "date": str(bound) if bound else None,
+                  "sampled": sampled(row["is_sampled"], row.get("source_limits")), "table_dates": {}}
+        if row.get("source_limits"):
+            source["inputs"] = json.loads(row["source_limits"])
+        sources.append(source)
+        for table in tables:
+            if table in mapping:
+                try:
+                    day = date.fromisoformat(mapping[table])
+                except (ValueError, TypeError):
+                    day = None
+                dates[table].append(day)
+                source["table_dates"][_sanitize_table_name(table)] = str(day) if day else None
+    return (min(global_dates) if None not in global_dates else None,
+            {_sanitize_table_name(t): min(days) if days and None not in days else None
+             for t, days in dates.items()}, sources)
+
+
 def _ingest_local_file(
     con: duckdb.DuckDBPyConnection,
     file_path: Path,
     imported: list[str],
     *,
+    limits: list | None = None,
+    watermark_table: str = "_watermarks",
     encoding: str = "utf-8-sig",
     sep: str | None = None,
     table_sources: dict[str, str] | None = None,
@@ -255,17 +295,15 @@ def _ingest_local_file(
         src = duckdb.connect(str(file_path), read_only=True, config={"enable_external_access": False})
         try:
             all_src_tables = [r[0] for r in src.execute("SHOW TABLES").fetchall()]
-            if "_watermarks" in all_src_tables:
-                try:
-                    wm_flags = [
-                        bool(r[0])
-                        for r in src.execute('SELECT is_sampled FROM "_watermarks" WHERE is_sampled IS NOT NULL').fetchall()
-                    ]
-                    if any(wm_flags):
-                        inherited_sampled = True
-                except Exception:
-                    pass
-            tables = [t for t in all_src_tables if t != "_watermarks"]
+            candidates = [t for t in all_src_tables if t.lower() in {"_watermarks", watermark_table.lower()}]
+            if len(candidates) > 1 or (not candidates and watermark_table.lower() != "_watermarks"):
+                raise ValueError("Missing or ambiguous watermark table")
+            tables = [t for t in all_src_tables if t not in candidates]
+            if candidates:
+                bound, dates, sources = _snapshot_limits(src, tables, candidates[0])
+                inherited_sampled = any(r["sampled"] for r in sources)
+                if limits is not None:
+                    limits.append((file_path.name, bound, dates, sources))
             for tbl in tables:
                 df = src.execute(f"SELECT * FROM {_quote_ident(tbl)}").df()
                 tname = _sanitize_table_name(tbl)
@@ -384,6 +422,7 @@ def profile_duckdb(
     source_name: str,
     is_sampled: bool = False,
     *,
+    limits: list | None = None,
     truncated_tables: list[str] | None = None,
 ) -> dict:
     tables = sorted(r[0] for r in con.execute("SHOW TABLES").fetchall() if r[0] != "_watermarks")
@@ -743,6 +782,17 @@ def profile_duckdb(
         max_closed: date | None = min(active_closed) if active_closed else max(closed_d for _, closed_d in temporal_bounds)
     else:
         max_closed = None
+    profile["event_estimate"] = str(max_closed) if max_closed else None
+    profile["snapshot_limits"] = []
+    for filename, bound, dates, sources in limits or []:
+        profile["snapshot_limits"].append({"file":filename,"date":str(bound) if bound else None,"sources":sources})
+        max_closed = min(max_closed,bound) if max_closed and bound else None
+        for name, day in dates.items():
+            table = profile["tables"][name]
+            estimate = table["suggested_max_closed_date"]
+            table["event_estimate"] = estimate
+            table["snapshot_limit"] = str(day) if day else None
+            table["suggested_max_closed_date"] = min(str(day),estimate) if day and estimate else table["snapshot_limit"]
     profile["suggested_max_closed_date"] = str(max_closed) if max_closed is not None else None
 
     wm_df = pd.DataFrame([{
@@ -751,6 +801,7 @@ def profile_duckdb(
         "table_dates": json.dumps({
             name: table["suggested_max_closed_date"] for name, table in profile["tables"].items()
         }),
+        "source_limits": json.dumps(profile["snapshot_limits"]),
         "loaded_at_utc": datetime.now(timezone.utc),
         "is_sampled": effective_sampled,
     }])
@@ -766,6 +817,9 @@ def _validate_no_io_collision(
 ) -> None:
     out_db_res = out_db.resolve()
     out_prof_res = out_profile.resolve()
+    wal = out_db.with_name(out_db.name + ".wal").resolve()
+    if wal in {out_prof_res, *(path.resolve() for path in file_list)}:
+        raise ValueError("Output DuckDB WAL collides with input or profile")
     if out_db_res == out_prof_res:
         raise ValueError(f"--out-db and --out-profile resolve to the same path: {out_db_res}")
     if input_dir is not None:
@@ -789,6 +843,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Ingest files or read-only DB into DuckDB snapshot and build profile.json.")
     parser.add_argument("--out-db", required=True, type=Path, help="Output DuckDB snapshot path")
     parser.add_argument("--out-profile", required=True, type=Path, help="Output profile JSON path")
+    parser.add_argument("--watermark-table", default="_watermarks", help="Input DuckDB watermark table; output uses _watermarks")
     parser.add_argument("--source-name", default="primary", help="Watermark source_name")
     parser.add_argument("--files", nargs="*", type=Path, default=[], help="Local files to ingest (CSV/TSV/Excel/JSON/Parquet/SQLite/DuckDB)")
     parser.add_argument("--input-dir", type=Path, default=None, help="Directory of local files to ingest")
@@ -825,11 +880,9 @@ def main() -> int:
 
     args.out_db.parent.mkdir(parents=True, exist_ok=True)
     args.out_profile.parent.mkdir(parents=True, exist_ok=True)
-    tmp_db = args.out_db.with_name(f".{args.out_db.name}.tmp.{os.getpid()}")
-    tmp_profile = args.out_profile.with_name(f".{args.out_profile.name}.tmp.{os.getpid()}")
-    for leftover in (tmp_db, tmp_db.with_name(tmp_db.name + ".wal"), tmp_profile):
-        if leftover.exists():
-            leftover.unlink()
+    suffix = secrets.token_hex(12)
+    tmp_db = args.out_db.with_name(f".{args.out_db.name}.tmp.{suffix}")
+    tmp_profile = args.out_profile.with_name(f".{args.out_profile.name}.tmp.{suffix}")
 
     imported: list[str] = []
     table_sources: dict[str, str] = {}
@@ -838,11 +891,14 @@ def main() -> int:
     truncated_tables: list[str] = []
     con = duckdb.connect(str(tmp_db))
     try:
+        limits = []
         for fpath in file_list:
             if _ingest_local_file(
                 con,
                 fpath,
                 imported,
+                limits=limits,
+                watermark_table=args.watermark_table,
                 encoding=args.encoding,
                 sep=args.sep,
                 table_sources=table_sources,
@@ -860,6 +916,7 @@ def main() -> int:
         profile = profile_duckdb(
             con,
             source_name=source_label,
+            limits=limits,
             is_sampled=bool(args.sampled or inherited_sampled),
             truncated_tables=truncated_tables,
         )
@@ -875,8 +932,25 @@ def main() -> int:
 
     try:
         tmp_profile.write_text(json.dumps(profile, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_db, args.out_db)
-        os.replace(tmp_profile, args.out_profile)
+        # Retain the previous inode until the companion profile is published.
+        backup = tmp_db.with_name(tmp_db.name + ".previous")
+        had_db = args.out_db.exists()
+        if had_db:
+            os.link(args.out_db, backup)
+        try:
+            os.replace(tmp_db, args.out_db)
+        except OSError:
+            backup.unlink(missing_ok=True)
+            raise
+        try:
+            os.replace(tmp_profile, args.out_profile)
+        except OSError:
+            if had_db:
+                os.replace(backup, args.out_db)
+            else:
+                args.out_db.unlink()
+            raise
+        backup.unlink(missing_ok=True)
         stale_wal = args.out_db.with_name(args.out_db.name + ".wal")
         if stale_wal.exists():
             stale_wal.unlink()

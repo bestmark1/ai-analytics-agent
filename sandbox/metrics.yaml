@@ -20,9 +20,25 @@ data_checks:
   date_continuity:
     table: "daily_metrics"
     date_column: "date"
+  unique_keys:
+    - {table: orders, columns: [order_id]}
+    - {table: users, columns: [user_id]}
+  relationships:
+    - {table: orders, column: user_id, parent: users, key: user_id, allow_null: false}
+  daily_reconciliation:
+    # Внутренняя сводка стенда фиксирует состояние на момент сборки.
+    versions: {orders: [v1], revenue_net: [v1, v2], active_users: [v1]}
+    distinct_counts:
+      active_users: {field: user_id, column: buyers}
+    alias: o
+    timestamp: created_at
+    amount: net_amount
+    count_column: orders
+    sum_column: revenue_net
+    decimals: 2
   non_null_keys:
     - table: "orders"
-      columns: ["order_id", "user_id", "created_at", "status"]
+      columns: ["order_id", "user_id", "created_at", "status", "net_amount"]
     - table: "users"
       columns: ["user_id", "is_test"]
   expected_enums:
@@ -65,7 +81,7 @@ metrics:
         valid_to: "2026-08-01"
         note: "Учебная граница смены версии 1 августа (как в Л2) для проверки VERSION_BOUNDARY"
         sql: |
-          SELECT ROUND(SUM(o.net_amount), 0) AS value
+          SELECT ROUND(CASE WHEN COUNT(*) = 0 THEN 0 ELSE SUM(o.net_amount) END, 0) AS value
           FROM orders o
           JOIN users u USING(user_id)
           WHERE NOT u.is_test
@@ -77,7 +93,7 @@ metrics:
         valid_to: null
         note: "Актуальная версия с 1 августа"
         sql: |
-          SELECT ROUND(SUM(o.net_amount), 0) AS value
+          SELECT ROUND(CASE WHEN COUNT(*) = 0 THEN 0 ELSE SUM(o.net_amount) END, 0) AS value
           FROM orders o
           JOIN users u USING(user_id)
           WHERE NOT u.is_test

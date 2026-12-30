@@ -4,8 +4,8 @@
 
 ## Как этим пользоваться (без ручного копирования файлов)
 
-Скилл установлен глобально (`~/.codex/skills/ai-analytics-agent` и `~/.gemini/skills/ai-analytics-agent` → `skill/`).
-В **любом** проекте открой чат и напиши, например:
+На проверенной машине `~/.local/share/herdr-skills/analytics-llm/ai-analytics-agent` ведёт в `skill/`. Прямых ссылок в `~/.codex/skills` и `~/.gemini/skills` нет. Автовызов в новом чате не проверен. Укажите путь к `skill/SKILL.md` и задачу. Перед обновлением прочитайте [условия совместимости](docs/analytics-checks.md).
+
 > *«Вот описание проекта и файлы `orders.csv`, `users.xlsx` (или: есть read-only доступ к Postgres/ClickHouse) — подключи аналитического агента».*
 
 Агент сам:
@@ -20,7 +20,7 @@
 ai-analytics-agent/
 ├── README.md                          # Этот файл
 ├── skill/
-│   ├── SKILL.md                       # Глобальный skill (установлен симлинком в ~/.codex/skills и ~/.gemini/skills)
+│   ├── SKILL.md                       # Инструкция аналитика
 │   └── references/                    # Ссылки на BLUEPRINT.md, ab-experiment.md, ml-guardrails.md
 ├── docs/
 │   ├── BLUEPRINT.md                   # Полная архитектура и карта всех 5 лекций (v1 → v3)
@@ -47,5 +47,5 @@ ai-analytics-agent/
 
 ```bash
 cd /Users/bestmark1/Documents/AI_projects/ai-analytics-agent
-uv run --python 3.13 --with sqlalchemy --with pytest --with duckdb --with sqlglot --with pyyaml --with numpy --with pandas --with openpyxl --with scipy --with tea-tasting pytest -q sandbox/test_starter_kit.py benchmark/test_pilot.py
+uv run --python 3.13 --with sqlalchemy --with pytest --with duckdb --with sqlglot --with pyyaml --with numpy --with pandas --with openpyxl --with scipy --with tea-tasting pytest -q sandbox/test_starter_kit.py benchmark/test_pilot.py benchmark/test_business.py benchmark/test_assessment.py
 ```

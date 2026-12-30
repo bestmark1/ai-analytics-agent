@@ -140,7 +140,7 @@ def build_sandbox(db_path: Path) -> Path:
 
     watermarks = pd.DataFrame([{
         "source_name": "shop_core",
-        "table_dates": json.dumps(dict.fromkeys(["orders", "events", "sessions"], "2026-08-30")),
+        "table_dates": json.dumps(dict.fromkeys(["orders", "events", "sessions", "daily_metrics"], "2026-08-30")),
         "max_closed_date": pd.Timestamp("2026-08-30").date(),
         "loaded_at_utc": pd.Timestamp("2026-08-31T00:15:00Z"),
         "is_sampled": False,

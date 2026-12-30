@@ -1,0 +1,43 @@
+project: museum
+timezone: UTC
+allowed_tables: [facts, channels, daily_metrics, ab, experiment_assignments, _watermarks]
+data_checks:
+  static_tables: [channels]
+  watermark_table: _watermarks
+  date_continuity: {table: daily_metrics, date_column: date}
+  unique_keys:
+    - {table: facts, columns: [day, channel]}
+  relationships:
+    - {table: facts, column: channel, parent: channels, key: channel, allow_null: false}
+  daily_reconciliation:
+    slice_table: facts
+    versions: {net_revenue: [v1], orders: [v1]}
+    alias: f
+    timestamp: day
+    amount: net
+    count_column: channels_count
+    sum_column: revenue
+    decimals: 2
+    additional_sums:
+      orders: orders
+      buyers: buyers
+      visitors: visitors
+      gross: gross
+      refunds: refunds
+      spend: spend
+      capacity: capacity
+metrics:
+  net_revenue:
+    base_table: facts
+    versions:
+      - version: v1
+        valid_from: '2026-10-01'
+        valid_to: null
+        sql: SELECT SUM(f.net) AS value FROM facts f WHERE f.day >= DATE ':start' AND f.day < DATE ':end'
+  orders:
+    base_table: facts
+    versions:
+      - version: v1
+        valid_from: '2026-10-01'
+        valid_to: null
+        sql: SELECT SUM(f.orders) AS value FROM facts f WHERE f.day >= DATE ':start' AND f.day < DATE ':end'

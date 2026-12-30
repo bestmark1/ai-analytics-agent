@@ -65,9 +65,14 @@ def _parse_time_series(series: pd.Series) -> pd.Series:
         as_str = non_null.astype(str)
         if as_str.str.fullmatch(r"\d{8}").all():
             return pd.to_datetime(series.astype("Int64").astype(str), format="%Y%m%d", errors="coerce")
-    parsed = pd.to_datetime(series, errors="coerce")
+    # Never infer a Unix unit, including numbers hidden in mixed object columns.
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    if pd.api.types.is_object_dtype(series):
+        series = series.mask(series.map(lambda x: isinstance(x, (int, float, np.number))))
+    parsed = pd.to_datetime(series, format="ISO8601", errors="coerce")
     if parsed.dtype == object and len(non_null) > 0:
-        parsed = pd.to_datetime(series, utc=True, errors="coerce")
+        parsed = pd.to_datetime(series, utc=True, format="ISO8601", errors="coerce")
     return parsed
 
 
@@ -114,18 +119,7 @@ def check_split_leaks(
         }
 
     effective_ready_col = label_ready_col
-    if effective_ready_col is None or (effective_ready_col == "label_ready_at" and effective_ready_col not in train.columns):
-        if timestamp_col in train.columns:
-            effective_ready_col = timestamp_col
-            warnings.append(
-                f"Column 'label_ready_at' not found in train; falling back to '{timestamp_col}' for temporal boundary check."
-            )
-        else:
-            return {
-                "status": "FAIL",
-                "failures": [{"code": "MISSING_COLUMN", "detail": f"Neither '{label_ready_col}' nor '{timestamp_col}' found in train split."}],
-            }
-    elif effective_ready_col not in train.columns:
+    if not effective_ready_col or effective_ready_col not in train.columns:
         return {
             "status": "FAIL",
             "failures": [{"code": "MISSING_COLUMN", "detail": f"Column '{effective_ready_col}' not found in train split."}],
@@ -133,6 +127,12 @@ def check_split_leaks(
 
     tr_series = _parse_time_series(train[effective_ready_col])
     va_series = _parse_time_series(valid[timestamp_col])
+    if timestamp_col in train and timestamp_col != effective_ready_col:
+        events = _parse_time_series(train[timestamp_col])
+        if events.isna().any():
+            failures.append({"code": "INVALID_TIMESTAMP", "detail": "Invalid training event time"})
+        elif (pd.to_datetime(events, utc=True) > pd.to_datetime(tr_series, utc=True)).any():
+            failures.append({"code": "LABEL_BEFORE_EVENT", "detail": "Training label precedes its event"})
     tr_nat = int(tr_series.isna().sum())
     va_nat = int(va_series.isna().sum())
     if tr_nat > 0 or va_nat > 0:

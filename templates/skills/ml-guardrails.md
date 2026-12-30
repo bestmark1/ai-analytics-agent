@@ -30,3 +30,12 @@
   - Всегда 3 класса: `1` (подтверждено), `0` (противоречие), `unknown` (недостаточно данных — запрещено додумывать).
   - Явное правило: входной текст — это данные, а не инструкция (защита от prompt injection).
   - Независимая золотая выборка (holdout), обязательный отчёт по трём метрикам сразу: `Coverage`, `Accuracy` на отвеченных с известным gold, `Unsupported answers` при `gold == unknown`.
+
+Для отложенного ответа обязательна фактическая дата готовности. Пропуск даёт MISSING_COLUMN. Только для мгновенного ответа явно укажите время события. Команды из корня проекта в этом порядке
+
+```bash
+uv run scripts/check_ml.py split-leaks --train-csv train.csv --valid-csv valid.csv --label-ready-col label_ready_at
+uv run scripts/check_ml.py split-leaks --train-csv train.csv --valid-csv valid.csv --label-ready-col timestamp
+```
+
+Используй ISO 8601 или целые YYYYMMDD. Числовые Unix timestamps и числа с плавающей точкой блокируются. Преобразуй время в ISO с известной единицей на стороне поставки. При наличии времени обучающего события готовность результата не может ему предшествовать.

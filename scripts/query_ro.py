@@ -27,7 +27,8 @@ import csv
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
-import os
+import hashlib
+import tempfile
 from pathlib import Path
 import re
 import sys
@@ -215,8 +216,9 @@ def validate_sql_ast(sql: str, allowed_tables: set[str]) -> tuple[bool, str | No
     """Validate SQL AST via sqlglot. Returns (ok, error_reason, has_join)."""
     try:
         statements = sqlglot.parse(sql, read="duckdb")
-    except sqlglot.errors.ParseError as exc:
-        return False, f"SQL parse error: {exc}", False
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError) as exc:
+        # The parser's raw diagnostic may include SQL literals.
+        return False, f"SQL parse error: {type(exc).__name__}. Check syntax and quoting.", False
 
     statements = [s for s in statements if s is not None]
     if len(statements) != 1:
@@ -523,6 +525,17 @@ def _sanitize_value(
     return val
 
 
+def _collision(output, *protected):
+    if output is None:
+        return None
+    for path in protected:
+        if path is None:
+            continue
+        if output.resolve() == path.resolve() or (output.exists() and path.exists() and output.samefile(path)):
+            return {"status": "BLOCKED", "code": "IO_PATH_COLLISION", "reason": "Use separate input, export and evidence files"}
+    return None
+
+
 def run_query(
     db_path: Path,
     metrics_path: Path | None,
@@ -537,6 +550,10 @@ def run_query(
     out_csv: Path | None = None,
     strict_fanout: bool = False,
 ) -> dict:
+    if collision := _collision(evidence_log, db_path, metrics_path, profile_path, out_csv):
+        return collision
+    if collision := _collision(out_csv, db_path, metrics_path, profile_path):
+        return collision
     allowed_tables, session_tz = _load_allowed_and_timezone(metrics_path, profile_path, config)
 
     ok, reason, has_join = validate_sql_ast(sql, allowed_tables)
@@ -583,19 +600,6 @@ def run_query(
             else:
                 fanout_check_status = "NO_JOIN"
 
-        if out_csv is not None:
-            out_csv_res = out_csv.resolve()
-            for protected in (db_path, metrics_path, profile_path):
-                if protected is not None and protected.resolve() == out_csv_res:
-                    payload = {
-                        "status": "BLOCKED",
-                        "code": "IO_PATH_COLLISION",
-                        "reason": f"--out-csv path collides with input file '{protected}'.",
-                        "sql": sql,
-                    }
-                    _append_evidence(evidence_log, payload)
-                    return payload
-
         if (strict_fanout or out_csv is not None) and (is_confirmed_fanout or fanout_check_status == "UNVERIFIED"):
             block_code = "JOIN_FANOUT" if is_confirmed_fanout else "JOIN_FANOUT_UNVERIFIED"
             payload = {
@@ -621,8 +625,8 @@ def run_query(
         if out_csv is not None:
             preview_limit = min(max_rows, 5)
             out_csv.parent.mkdir(parents=True, exist_ok=True)
-            tmp_csv = out_csv.with_name(f".{out_csv.name}.tmp.{os.getpid()}")
-            with tmp_csv.open("w", encoding="utf-8", newline="") as fh:
+            with tempfile.NamedTemporaryFile(mode="w", dir=out_csv.parent, delete=False, encoding="utf-8", newline="") as fh:
+                tmp_csv = Path(fh.name)
                 writer = csv.writer(fh, lineterminator="\n")
                 writer.writerow(columns)
                 while True:
@@ -724,6 +728,10 @@ def _append_evidence(evidence_log: Path | None, payload: dict) -> None:
         "reason": payload.get("reason"),
         "sql": payload["sql"],
     }
+    _write_record(evidence_log,record)
+
+
+def _write_record(evidence_log,record):
     evidence_log.parent.mkdir(parents=True, exist_ok=True)
     with evidence_log.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -738,13 +746,18 @@ def run_month_metric(
     evidence_log: Path | None = None,
 ) -> dict:
     """Check and query a whole calendar month in one read-only transaction."""
+    if collision := _collision(evidence_log, db_path, metrics_path):
+        return collision
     try:
         if not re.fullmatch(r"[0-9]{4}-[0-9]{2}", month):
             raise ValueError("Invalid month format")
         start = date.fromisoformat(f"{month}-01")
         end = start + timedelta(days=monthrange(start.year, start.month)[1])
     except (ValueError, OverflowError):
-        return {"status": "BLOCKED", "code": "INVALID_MONTH", "reason": "Use a calendar month in YYYY-MM"}
+        result = {"status": "BLOCKED", "code": "INVALID_MONTH", "reason": "Use a calendar month in YYYY-MM"}
+
+        _metric_event(evidence_log,db_path,metric,{"month":month},result)
+        return result
 
     return run_metric(db_path, metrics_path, metric, start.isoformat(), end.isoformat(), max_rows, evidence_log)
 
@@ -758,6 +771,58 @@ def run_metric(
     max_rows: int = 30,
     evidence_log: Path | None = None,
 ) -> dict:
+    if collision := _collision(evidence_log, db_path, metrics_path):
+        return collision
+    try:
+        result = _calculate(db_path,metrics_path,metric,start,end,max_rows)
+    except Exception:
+        _metric_event(evidence_log,db_path,metric,{"start":start,"end":end},{"status":"ERROR","code":"REQUEST_ERROR"})
+        raise
+    _metric_event(evidence_log,db_path,metric,{"start":start,"end":end},result)
+    return result
+
+
+def _metric_event(log, db, key, period, result):
+    if log is None:
+        return
+    check = result.get("preflight", {})
+    version = (check.get("metric_version") or {}).get("version")
+    codes = [item["code"] for item in check.get("failures", [])]
+    ok = result["status"] == "OK"
+    identity = str(db.resolve())
+    if db.is_file():
+        stat = db.stat()
+        identity += f":{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+    record = {
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "snapshot": hashlib.sha256(identity.encode()).hexdigest(),
+        "status": result["status"],
+        "metric": key if IDENT_RE.fullmatch(key) else None,
+        "version": version if re.fullmatch(r"[a-zA-Z0-9_.-]+", str(version)) else None,
+        "period": {
+            k: v if re.fullmatch(r"[0-9-]{1,10}", v) else None
+            for k, v in period.items()
+        },
+        "stage": "complete" if ok else ("preflight" if codes or not check else "query"),
+        "reason": None
+        if ok
+        else (",".join(codes) or result.get("code") or "QUERY_FAILED"),
+        "row_count": result.get("row_count"),
+    }
+    if ok:
+        sql = result["sql"]
+        record["sql_sha256"] = hashlib.sha256(sql.encode()).hexdigest()
+        # Keep only the requested date literals. Drop comments and other literal values.
+        tree = sqlglot.parse_one(sql, read="duckdb")
+        for node in tree.walk():
+            node.comments = None
+            if isinstance(node, exp.Literal) and node.this not in period.values():
+                node.replace(exp.Placeholder())
+        record["sql"] = tree.sql(dialect="duckdb")
+    _write_record(log, record)
+
+
+def _calculate(db_path, metrics_path, metric, start, end, max_rows):
     """Check and query an exact [start, end) range in one read-only transaction."""
     config = yaml.safe_load(metrics_path.read_text(encoding="utf-8"))
     with duckdb.connect(str(db_path), read_only=True, config={"enable_external_access": False}) as connection:
@@ -782,7 +847,7 @@ def run_metric(
         start_date, end_date = date.fromisoformat(start), date.fromisoformat(end)
         sql = definitions[0].replace("':start'", f"'{start_date}'").replace("':end'", f"'{end_date}'")
         result = run_query(
-            db_path, metrics_path, sql, max_rows=max_rows, evidence_log=evidence_log,
+            db_path, metrics_path, sql, max_rows=max_rows, evidence_log=None,
             connection=connection, config=config, base_table=version["base_table"], strict_fanout=True,
         )
         return {**result, "preflight": checked}
@@ -824,6 +889,10 @@ def main() -> int:
     else:
         if args.month is not None or has_range:
             parser.error("--month, --start and --end require --metric")
+        for output in (args.out_csv, args.evidence_log):
+            if collision := _collision(output, args.sql_file):
+                print(json.dumps(collision))
+                return 2
         sql = args.sql if args.sql is not None else args.sql_file.read_text(encoding="utf-8")
         result = run_query(
             db_path=args.db,

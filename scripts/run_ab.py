@@ -32,6 +32,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_slice  # noqa: E402
 import query_ro  # noqa: E402
+from _sampling import read_flags  # noqa: E402
 
 SAFE_NA_VALUES = ["", "NULL", "null", "NaN", "nan", "N/A", "n/a", "#N/A"]
 
@@ -98,6 +99,33 @@ def _guardrail_bound(
     return float(g_diff - t_crit * g_se), "Welch t (one-sided 95% lower)", None
 
 
+def _registry_error(df, registry, metrics):
+    def stamps(frame, name):
+        if name not in frame or pd.api.types.is_numeric_dtype(frame[name]):
+            return None
+        values = pd.to_datetime(
+            frame[name], utc=True, format="ISO8601", errors="coerce"
+        )
+        return None if values.isna().any() else values
+
+    assigned = stamps(registry, "assigned_at")
+    actual = stamps(df, "assigned_at")
+    if assigned is None or actual is None:
+        return "REGISTRY_DATES_REQUIRED"
+    if (assigned != actual).any():
+        return "ASSIGNMENT_MISMATCH"
+    observed = stamps(df, "observed_until")
+    if observed is None:
+        return "OBSERVATION_WINDOW_UNVERIFIED"
+    for name in filter(None, metrics):
+        closed = stamps(registry, name + "_closed_at")
+        if closed is None:
+            return "SOURCE_CLOSURE_REQUIRED:" + name
+        if (observed > closed).any():
+            return "SOURCE_CLOSURE_EXCEEDED:" + name
+    return None
+
+
 def _window_complete(df: pd.DataFrame, days: int | None) -> bool:
     if not isinstance(days, int) or isinstance(days, bool) or days <= 0:
         return False
@@ -137,8 +165,13 @@ def evaluate_ab(
     primary_direction: str = "higher_is_better",
     guardrail_direction: str = "upper_is_bad",
     window_days: int | None = None,
+    registry: pd.DataFrame | None = None,
 ) -> dict:
     # 1. Contract & ITT checks
+    if (not isinstance(srm_alpha, (int, float)) or not 0 < srm_alpha < 1
+            or not isinstance(expected_ratio, (list, tuple)) or len(expected_ratio) != 2
+            or any(not isinstance(x, (int, float)) or isinstance(x, bool) or not np.isfinite(x) or x <= 0 for x in expected_ratio)):
+        return {"status": "FAIL", "code": "INVALID_SRM", "detail": "Require 0 < alpha < 1 and two positive finite weights"}
     if primary_direction not in {"higher_is_better", "lower_is_better"}:
         return {
             "status": "FAIL",
@@ -265,9 +298,18 @@ def evaluate_ab(
             ),
         }
 
+    time_error = "ITT_NOT_VERIFIED" if expected_assignments is None and expected_units is None else "REGISTRY_DATES_REQUIRED"
+    if registry is not None:
+        if not {unit_col,variant_col} <= set(registry):
+            return {"status":"FAIL","code":"MISSING_COLUMN","detail":"Registry needs unit and variant"}
+        if registry[unit_col].duplicated().any() or registry[[unit_col,variant_col]].isna().any().any():
+            return {"status":"FAIL","code":"REGISTRY_CONFLICT","detail":"Require one assignment per unit"}
+        mapping = dict(zip(registry[unit_col],registry[variant_col]))
+        if expected_assignments is not None and mapping != expected_assignments:
+            return {"status":"FAIL","code":"REGISTRY_CONFLICT"}
+        expected_assignments = mapping
     itt_verified = False
     if expected_assignments is not None:
-        itt_verified = True
         observed_map = dict(zip(df[unit_col].tolist(), df[variant_col].tolist()))
         expected_keys = set(expected_assignments.keys())
         observed_keys = set(observed_map.keys())
@@ -287,8 +329,17 @@ def evaluate_ab(
                     "Keep exact assigned population and variants via LEFT JOIN."
                 ),
             }
-    elif expected_units is not None:
-        itt_verified = True
+        if registry is not None:
+            if "experiment_id" in df or "experiment_id" in registry:
+                if (any("experiment_id" not in frame or frame.experiment_id.isna().any()
+                        or frame.experiment_id.nunique() != 1 for frame in (df, registry))
+                        or str(df.experiment_id.iloc[0]) != str(registry.experiment_id.iloc[0])):
+                    return {"status": "FAIL", "code": "REGISTRY_CONFLICT", "detail": "Require a single matching experiment_id"}
+            aligned = registry.set_index(unit_col).loc[df[unit_col]].reset_index(drop=True)
+            time_error = _registry_error(df.reset_index(drop=True), aligned,
+                                         [primary_metric,guardrail_col,ratio_num,ratio_den])
+            itt_verified = time_error not in {"REGISTRY_DATES_REQUIRED","ASSIGNMENT_MISMATCH"}
+    if expected_units is not None:
         observed_units = set(df[unit_col].tolist())
         missing_units = len(expected_units - observed_units)
         extra_units = len(observed_units - expected_units)
@@ -334,6 +385,8 @@ def evaluate_ab(
     res_df = tt_res.to_pandas().set_index("metric")
 
     srm_p = float(res_df.loc["srm", "pvalue"])
+    if not 0 <= srm_p <= 1:
+        return {"status": "FAIL", "code": "INVALID_SRM", "detail": "Invalid SRM p-value"}
     srm_failed = srm_p < srm_alpha
 
     primary_key = "primary_cuped" if covariate else "primary_raw"
@@ -444,13 +497,13 @@ def evaluate_ab(
     else:
         launch_blocked_reason = "GUARDRAIL_NOT_CHECKED"
 
-    window_complete = _window_complete(df, window_days)
+    window_complete = time_error is None and _window_complete(df, window_days)
     can_launch = bool(window_complete and (not srm_failed) and itt_verified and benefit_passed and (safety_passed is True))
     if not can_launch and launch_blocked_reason is None:
         if srm_failed:
             launch_blocked_reason = "SRM_FAILED"
-        elif not itt_verified:
-            launch_blocked_reason = "ITT_NOT_VERIFIED"
+        elif time_error:
+            launch_blocked_reason = time_error
         elif not window_complete:
             launch_blocked_reason = "OBSERVATION_WINDOW_UNVERIFIED"
         elif not benefit_passed:
@@ -504,17 +557,20 @@ def main() -> int:
     parser.add_argument("--window-days", type=int, help="Required for launch. Supply assigned_at and observed_until in UTC.")
     parser.add_argument("--expected-ratio", default="0.5,0.5")
     parser.add_argument("--srm-alpha", type=float, default=0.001)
-    parser.add_argument("--itt-registry-table", default=None, help="Optional assignment table in DuckDB to enforce full ITT")
+    parser.add_argument("--itt-registry-table", default=None, help="DuckDB registry with unit, variant, assigned_at and <metric>_closed_at for launch")
     parser.add_argument(
         "--itt-registry-sql",
         default=None,
-        help="Optional read-only SELECT returning (unit_col, variant_col) for ITT registry (e.g. excluding test users)",
+        help="Registry SELECT with unit, variant, assigned_at and <metric>_closed_at for launch",
     )
-    parser.add_argument("--itt-registry-csv", type=Path, default=None, help="Optional assignment registry CSV (unit_col, variant_col) for --csv mode")
-    parser.add_argument("--itt-experiment-id", default=None, help="Optional experiment_id filter in assignment table/CSV")
+    parser.add_argument("--itt-registry-csv", type=Path, default=None, help="CSV registry with unit, variant, assigned_at and <metric>_closed_at for launch")
+    parser.add_argument("--itt-experiment-id", default=None, help="Filter registry by experiment_id. Include matching experiment_id in analysis data.")
     args = parser.parse_args()
 
-    expected_assignments: dict | None = None
+    if sum(bool(x) for x in (args.itt_registry_csv, args.itt_registry_sql, args.itt_registry_table)) > 1 or (args.db and args.itt_registry_csv):
+        print(json.dumps({"status":"FAIL","code":"INVALID_ARGS","detail":"Choose one matching registry input"}))
+        return 2
+    reg_df = None
     if args.csv:
         if args.itt_registry_table or args.itt_registry_sql:
             print(json.dumps({
@@ -523,36 +579,9 @@ def main() -> int:
                 "detail": "--itt-registry-table / --itt-registry-sql require --db (use --itt-registry-csv with --csv).",
             }, ensure_ascii=False, indent=2))
             return 2
-        df = pd.read_csv(args.csv, keep_default_na=False, na_values=SAFE_NA_VALUES)
+        df = pd.read_csv(args.csv, dtype={args.unit_col: str, "experiment_id": str}, keep_default_na=False, na_values=SAFE_NA_VALUES)
         if args.itt_registry_csv:
-            reg_df = pd.read_csv(args.itt_registry_csv, keep_default_na=False, na_values=SAFE_NA_VALUES)
-            if args.itt_experiment_id:
-                if "experiment_id" not in reg_df.columns:
-                    print(json.dumps({
-                        "status": "FAIL",
-                        "code": "MISSING_COLUMN",
-                        "detail": "Registry CSV missing 'experiment_id' column required by --itt-experiment-id.",
-                    }, ensure_ascii=False, indent=2))
-                    return 2
-                reg_df = reg_df.loc[reg_df["experiment_id"] == args.itt_experiment_id]
-            for req_c in (args.unit_col, args.variant_col):
-                if req_c not in reg_df.columns:
-                    print(json.dumps({
-                        "status": "FAIL",
-                        "code": "MISSING_COLUMN",
-                        "detail": f"Registry CSV missing column '{req_c}'.",
-                    }, ensure_ascii=False, indent=2))
-                    return 2
-            expected_assignments = {}
-            for uid, var in zip(reg_df[args.unit_col].tolist(), reg_df[args.variant_col].tolist()):
-                if uid in expected_assignments and expected_assignments[uid] != var:
-                    print(json.dumps({
-                        "status": "FAIL",
-                        "code": "REGISTRY_CONFLICT",
-                        "detail": f"Registry CSV assigns conflicting variants to {args.unit_col}={uid!r}.",
-                    }, ensure_ascii=False, indent=2))
-                    return 2
-                expected_assignments[uid] = var
+            reg_df = pd.read_csv(args.itt_registry_csv, dtype={args.unit_col: str, "experiment_id": str}, keep_default_na=False, na_values=SAFE_NA_VALUES)
     elif args.db and args.sql and args.metrics:
         cfg = yaml.safe_load(args.metrics.read_text(encoding="utf-8"))
         allowed = set(cfg.get("allowed_tables", []))
@@ -566,45 +595,46 @@ def main() -> int:
                 print(json.dumps({"status": "BLOCKED", "reason": f"Registry SQL blocked: {reason_reg}"}, ensure_ascii=False, indent=2))
                 return 2
         con = duckdb.connect(str(args.db), read_only=True, config={"enable_external_access": False})
+        stage = "preflight"
         try:
             check_slice.apply_session_timezone(con, cfg.get("timezone"))
-            existing_tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
-            wm_table = cfg.get("data_checks", {}).get("watermark_table", "_watermarks")
-            if wm_table in existing_tables and query_ro.IDENT_RE.fullmatch(wm_table):
-                sampled_rows = con.execute(
-                    f'SELECT source_name FROM "{wm_table}" WHERE is_sampled = true'
-                ).fetchall()
-                if sampled_rows:
-                    srcs = [r[0] for r in sampled_rows]
-                    print(json.dumps({
-                        "status": "BLOCKED",
-                        "code": "SAMPLED_DATA",
-                        "detail": f"Cannot evaluate A/B launch on sampled snapshot (sources={srcs}).",
-                    }, ensure_ascii=False, indent=2))
-                    return 2
+            tables = {r[0].lower() for r in con.execute("SHOW TABLES").fetchall()}
+            checks = cfg.get("data_checks", {})
+            wm = checks.get("watermark_table", "_watermarks")
+            try:
+                ident = check_slice._safe_ident(wm)
+                matches = tables.intersection({"_watermarks", wm.lower()})
+                if "watermark_table" in checks or matches:
+                    if matches != {wm.lower()}:
+                        raise ValueError("Missing or ambiguous watermark table")
+                    if read_flags(con, ident):
+                        print(
+                            json.dumps(
+                                {
+                                    "status": "BLOCKED",
+                                    "code": "SAMPLED_DATA",
+                                    "detail": "Cannot launch on sampled data",
+                                }
+                            )
+                        )
+                        return 2
+            except (TypeError, ValueError):
+                print(
+                    json.dumps(
+                        {
+                            "status": "BLOCKED",
+                            "code": "MISSING_WATERMARKS",
+                            "detail": "Check watermark_table and sampling flags",
+                        }
+                    )
+                )
+                return 2
 
+            stage = "analysis"
             df = con.execute(args.sql).df()
+            stage = "registry"
             if args.itt_registry_sql:
                 reg_df = con.execute(args.itt_registry_sql).df()
-                for req_c in (args.unit_col, args.variant_col):
-                    if req_c not in reg_df.columns:
-                        print(json.dumps({
-                            "status": "FAIL",
-                            "code": "MISSING_COLUMN",
-                            "detail": f"Registry SQL missing column '{req_c}'.",
-                        }, ensure_ascii=False, indent=2))
-                        return 2
-                rows = list(zip(reg_df[args.unit_col].tolist(), reg_df[args.variant_col].tolist()))
-                expected_assignments = {}
-                for uid, var in rows:
-                    if uid in expected_assignments and expected_assignments[uid] != var:
-                        print(json.dumps({
-                            "status": "FAIL",
-                            "code": "REGISTRY_CONFLICT",
-                            "detail": f"Registry SQL assigns conflicting variants to {args.unit_col}={uid!r}.",
-                        }, ensure_ascii=False, indent=2))
-                        return 2
-                    expected_assignments[uid] = var
             elif args.itt_registry_table:
                 if args.itt_registry_table not in allowed:
                     print(json.dumps({"status": "BLOCKED", "reason": f"Registry table '{args.itt_registry_table}' not in allowed_tables"}, ensure_ascii=False))
@@ -614,31 +644,40 @@ def main() -> int:
                         print(json.dumps({"status": "BLOCKED", "reason": f"Unsafe SQL identifier: {ident!r}"}, ensure_ascii=False))
                         return 2
                 if args.itt_experiment_id:
-                    rows = con.execute(
-                        f'SELECT "{args.unit_col}", "{args.variant_col}" FROM "{args.itt_registry_table}" WHERE experiment_id = ?',
+                    reg_df = con.execute(
+                        f'SELECT * FROM "{args.itt_registry_table}" WHERE experiment_id = ?',
                         [args.itt_experiment_id],
-                    ).fetchall()
+                    ).df()
                 else:
-                    rows = con.execute(
-                        f'SELECT "{args.unit_col}", "{args.variant_col}" FROM "{args.itt_registry_table}"'
-                    ).fetchall()
-                expected_assignments = {}
-                for uid, var in rows:
-                    if uid in expected_assignments and expected_assignments[uid] != var:
-                        print(json.dumps({
-                            "status": "FAIL",
-                            "code": "REGISTRY_CONFLICT",
-                            "detail": f"Registry table '{args.itt_registry_table}' assigns conflicting variants to {args.unit_col}={uid!r}.",
-                        }, ensure_ascii=False, indent=2))
-                        return 2
-                    expected_assignments[uid] = var
+                    reg_df = con.execute(
+                        f'SELECT * FROM "{args.itt_registry_table}"'
+                    ).df()
+        except duckdb.Error as exc:
+            # DuckDB diagnostics can contain query text and values from the data.
+            print(json.dumps({
+                "status": "ERROR",
+                "code": "SQL_EXECUTION_ERROR",
+                "stage": stage,
+                "error_type": type(exc).__name__,
+                "reason": "DuckDB could not execute the query. Check columns, types and explicit casts.",
+            }))
+            return 2
         finally:
             con.close()
     else:
         print(json.dumps({"status": "ERROR", "reason": "Provide --csv OR (--db + --metrics + --sql)."}, ensure_ascii=False))
         return 2
 
-    r_ctrl, r_treat = map(float, args.expected_ratio.split(","))
+    if args.itt_experiment_id:
+        if reg_df is None or "experiment_id" not in reg_df:
+            print(json.dumps({"status":"FAIL","code":"MISSING_COLUMN","detail":"Require registry experiment_id"}))
+            return 2
+        reg_df = reg_df.loc[reg_df.experiment_id.astype(str) == args.itt_experiment_id]
+    try:
+        r_ctrl, r_treat = map(float, args.expected_ratio.split(","))
+    except ValueError:
+        print(json.dumps({"status": "FAIL", "code": "INVALID_SRM"}))
+        return 2
     result = evaluate_ab(
         df=df,
         unit_col=args.unit_col,
@@ -655,7 +694,7 @@ def main() -> int:
         expected_ratio=(r_ctrl, r_treat),
         window_days=args.window_days,
         srm_alpha=args.srm_alpha,
-        expected_assignments=expected_assignments,
+        registry=reg_df,
         primary_direction=args.primary_direction,
         guardrail_direction=args.guardrail_direction,
     )

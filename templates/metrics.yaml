@@ -18,9 +18,30 @@ data_checks:
   date_continuity:
     table: "daily_metrics"
     date_column: "date"
+  unique_keys:
+    - {table: orders, columns: [order_id]}
+    - {table: users, columns: [user_id]}
+  relationships:
+    - {table: orders, column: user_id, parent: users, key: user_id, allow_null: false}
+  # Независимый контроль с теми же фильтрами. Здесь v1 выручки до августа
+  # использует только paid. Эти итоги поставляются отдельно.
+  daily_reconciliation:
+    versions: {net_revenue: [v1, v2], active_users: [v1]}
+    control_columns:
+      net_revenue:
+        v1: {count_column: paid_orders, sum_column: paid_revenue}
+    distinct_counts:
+      active_users: {field: user_id, column: buyers}
+    alias: o
+    timestamp: created_at
+    amount: net_amount
+    count_column: orders
+    sum_column: revenue_net
+    decimals: 2
   non_null_keys:
+    - {table: users, columns: [user_id, is_test]}
     - table: "orders"
-      columns: ["order_id", "user_id", "created_at", "status"]
+      columns: ["order_id", "user_id", "created_at", "status", "net_amount"]
   expected_enums:
     - table: "orders"
       column: "status"
@@ -45,7 +66,7 @@ metrics:
         valid_to: "2026-08-01"
         note: "Историческая формула: только статус paid (без учёта возвратов)"
         sql: |
-          SELECT ROUND(SUM(o.net_amount), 2) AS value
+          SELECT ROUND(CASE WHEN COUNT(*) = 0 THEN 0 ELSE SUM(o.net_amount) END, 2) AS value
           FROM orders o
           JOIN users u USING(user_id)
           WHERE NOT u.is_test
@@ -57,7 +78,7 @@ metrics:
         valid_to: null
         note: "Актуальная формула: чистая выручка с учётом возвратов (paid и refunded, где возвраты учтены в net_amount)"
         sql: |
-          SELECT ROUND(SUM(o.net_amount), 2) AS value
+          SELECT ROUND(CASE WHEN COUNT(*) = 0 THEN 0 ELSE SUM(o.net_amount) END, 2) AS value
           FROM orders o
           JOIN users u USING(user_id)
           WHERE NOT u.is_test
