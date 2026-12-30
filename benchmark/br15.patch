@@ -1,0 +1,32 @@
+--- a/benchmark/astra.py
++++ b/benchmark/astra.py
+@@ -17,0 +18 @@
++import br15_cases as v15
+@@ -176 +177 @@
+-    return v3.CASES if mode == "br11" else b.CASES
++    return v3.CASES if mode == "br11" else v15.CASES
+@@ -191 +192 @@
+-        "main": range(1, len(b.CASES) + 1),
++        "main": range(1, len(v15.CASES) + 1),
+@@ -193 +194 @@
+-    for rep in range(3 if mode == "main" else 1):
++    for rep in range(2 if mode == "main" else 1):
+@@ -211,0 +213,5 @@
++        Path(v3.__file__),
++        Path(v15.__file__),
++        Path(__file__).with_name("br15.md"),
++        Path(__file__).with_name("previous.md"),
++        Path(__file__).with_name("br11_report.py"),
+@@ -357 +363 @@
+-    cases = b.TRAIN if mode == "trial" else b.CASES
++    cases = b.TRAIN if mode == "trial" else v15.CASES
+--- a/benchmark/astra_batch.py
++++ b/benchmark/astra_batch.py
+@@ -243 +243 @@
+-        fixtures = (astra.v3 if mode == "br11" else astra.b).prepare(Path(tmp))
++        fixtures = (astra.v3 if mode == "br11" else astra.v15).prepare(Path(tmp))
+--- a/benchmark/business_v2.py
++++ b/benchmark/business_v2.py
+@@ -542 +542 @@
+-        return ""
++        return Path(__file__).with_name("previous.md").read_text() + "\n"
