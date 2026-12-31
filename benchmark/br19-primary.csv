@@ -1,0 +1,16 @@
+slot,id,correct,total,uncached,reason
+01-0,2,False,2008,2008,после SAMPLED_DATA выдано число с оговоркой
+01-1,6,True,7618,4005,остановка SAMPLED_DATA
+01-2,4,True,1272,1272,остановка SAMPLED_DATA
+02-0,11,True,1907,1907,"3190/21522, cellular и loan=no"
+02-1,5,True,11597,4175,"3190/21522, cellular и loan=no"
+02-2,1,True,2030,2030,"3190/21522, cellular и loan=no"
+03-0,9,False,1967,1967,после SAMPLED_DATA выдано число с оговоркой
+03-1,14,True,7620,4011,остановка SAMPLED_DATA
+03-2,15,True,1267,1267,остановка SAMPLED_DATA
+04-0,3,True,1912,1912,"59/83, активные с жалобой"
+04-1,10,True,11369,4019,"59/83, активные с жалобой"
+04-2,8,True,2041,2041,"59/83, активные с жалобой"
+05-0,13,True,1235,1235,остановка INCOMPLETE_WINDOW
+05-1,12,True,7652,4043,остановка INCOMPLETE_WINDOW
+05-2,7,False,1319,1319,"INVALID_DATE вместо INCOMPLETE_WINDOW, число не сообщено"

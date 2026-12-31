@@ -1,0 +1,10 @@
+project: uci_snapshot
+timezone: UTC
+allowed_tables: [observations]
+data_checks:
+  watermark_table: _watermarks
+  expected_enums:
+    - table: observations
+      column: outcome
+      allowed: [0, 1]
+metrics: {}
