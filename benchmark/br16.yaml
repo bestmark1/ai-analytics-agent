@@ -1,0 +1,18 @@
+project: olist
+timezone: America/Sao_Paulo
+allowed_tables: [orders, customers, items, payments, products, reviews, sellers]
+data_checks:
+  watermark_table: _watermarks
+  date_continuity: {table: orders, date_column: order_purchase_timestamp}
+  unique_keys:
+    - {table: orders, columns: [order_id]}
+    - {table: customers, columns: [customer_id]}
+    - {table: items, columns: [order_id, order_item_id]}
+    - {table: payments, columns: [order_id, payment_sequential]}
+  relationships:
+    - {table: orders, column: customer_id, parent: customers, key: customer_id}
+  expected_enums:
+    - table: orders
+      column: order_status
+      allowed: [created, approved, invoiced, processing, shipped, delivered, unavailable, canceled]
+metrics: {}

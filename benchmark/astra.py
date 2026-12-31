@@ -77,8 +77,8 @@ class Server:
             )
         }
 
-    def solve(self, case, skill, fixtures, row):
-        system, user = b.context(case, skill, fixtures)
+    def solve(self, case, skill, fixtures, row, *, suite=b):
+        system, user = suite.context(case, skill, fixtures)
         tools = [
             dict(
                 type="function",
@@ -87,7 +87,7 @@ class Server:
                 inputSchema=f["parameters"],
                 deferLoading=False,
             )
-            for f in (t["function"] for t in b.tools())
+            for f in (t["function"] for t in suite.tools())
         ]
         meta = self.request(
             "thread/start",
@@ -123,13 +123,7 @@ class Server:
                     name, args = data["tool"], data["arguments"]
                     if len(row["trace"]) >= 28:
                         raise RuntimeError("Tool limit")
-                    result = pilot.call_tool(
-                        name,
-                        args,
-                        fixtures[case.fixture],
-                        metrics=b.METRICS,
-                        ab_options=b.AB_OPTIONS,
-                    )
+                    result = suite.call(case, fixtures, name, **args)
                     row["trace"].append([name, args, result])
                     self.send(
                         id=msg["id"],
