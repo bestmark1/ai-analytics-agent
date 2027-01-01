@@ -2626,3 +2626,28 @@ def test_skill_routes_and_shared_safety_rules():
         assert path in core
         text = (skill / path).read_text()
         assert all(term in text for term in terms)
+
+
+def test_skill_incomplete_window_and_date_rules():
+    skill = ROOT / "skill"
+    core = (skill / "SKILL.md").read_text()
+    protocol = (skill / "references/ab-experiment.md").read_text()
+    for text in (core, protocol):
+        rule = next((line for line in text.splitlines() if "window_complete=false" in line), "")
+        assert "не публикуй" in rule and "blocked_reason" in rule
+        assert "защитной" in rule and "интервал" in rule
+    assert "INVALID_DATE" in core and "YYYY-MM-DD" in core
+    assert "один раз" in core and "исходный период" in core
+
+
+def test_skill_specialist_references():
+    skill = ROOT / "skill"
+    core = (skill / "SKILL.md").read_text()
+    for name, terms in {
+        "metrics-sql": ("--evidence-log", "--base-table", "--metric", "daily_reconciliation"),
+        "diagnostics": ("changelog.md", "Симпсона", "эмпир", "остаток"),
+    }.items():
+        path = f"references/{name}.md"
+        assert path in core
+        text = (skill / path).read_text()
+        assert all(term in text for term in terms)

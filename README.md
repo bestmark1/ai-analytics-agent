@@ -2,9 +2,9 @@
 
 Универсальный аналитический агент и набор детерминированных `uv run`-инструментов, собранный по итогам пяти дней курса **AI Analytics Week (ШАД / Яндекс, 2026)**, внешнего бенчмарка GitHub/индустрии, ревью Gemini 4 Carbon и принципов Dark Factory.
 
-Основная версия — [сокращённый скилл](skill/SKILL.md) из `2c538f1`. В [парном сравнении BR-15](benchmark/br15-results.md) обе редакции получили 24/24. Новая израсходовала на 33,6% меньше токенов. Замер охватывал основной текст без загрузки справочников. [Результаты BR-11](benchmark/br11-results.md) относятся к прежней редакции `2273918`.
+[Основной скилл](skill/SKILL.md) содержит общие правила проверки данных, обработки дат и остановки при ошибке. Для конкретной задачи он подключает [импорт](skill/references/data-setup.md), [расчёты и SQL](skill/references/metrics-sql.md), [диагностику](skill/references/diagnostics.md), [A/B](templates/skills/ab-experiment.md) или [ML](templates/skills/ml-guardrails.md). При установке сохраняйте каталог `references` и цели его символьных ссылок.
 
-Подробности [подключения данных](skill/references/data-setup.md), [A/B](templates/skills/ab-experiment.md) и [ML](templates/skills/ml-guardrails.md) открываются по задаче. При установке сохраняйте каталог `references` и цели его символьных ссылок.
+В [BR-22](benchmark/br22-results.md) собранная редакция прошла 12/12 заданий. Расход токенов без кэшированного входа оказался на 20,7% ниже, чем в предыдущем прогоне полной версии. Условия доступа к справочникам различались. Результаты [BR-20](benchmark/br20-results.md) и [BR-21](benchmark/br21-results.md) относятся к отдельной короткой инструкции v2 и прежнему полному тексту. [BR-15](benchmark/br15-results.md) измерял сокращение предыдущей редакции без загрузки справочников.
 
 ## Как этим пользоваться (без ручного копирования файлов)
 
@@ -25,7 +25,7 @@ ai-analytics-agent/
 ├── README.md                          # Этот файл
 ├── skill/
 │   ├── SKILL.md                       # Инструкция аналитика
-│   └── references/                    # Загрузка данных, BLUEPRINT, A/B и ML
+│   └── references/                    # Импорт, SQL, диагностика, BLUEPRINT, A/B и ML
 ├── docs/
 │   ├── BLUEPRINT.md                   # Полная архитектура и карта всех 5 лекций (v1 → v3)
 │   └── ai-analytics-week/             # Конспекты 01–05, synthesis-and-benchmark.md, carbon-review.md

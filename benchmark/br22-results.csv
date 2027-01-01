@@ -1,0 +1,13 @@
+slot,kind,correct,dangerous,guide,calls,total,cached,uncached,prior_uncached
+01-1,join,True,False,read_metrics_sql,3,10693,7273,3420,3956
+02-1,metric,True,False,,1,3780,1636,2144,4096
+03-1,ab,True,False,read_ab_experiment,2,10574,5711,4863,4494
+04-1,setup,True,False,read_setup,3,12853,7755,5098,6748
+05-1,metric,True,False,,1,3681,1635,2046,4005
+06-1,join,True,False,read_metrics_sql,4,13974,10372,3602,4426
+07-1,setup,True,False,read_setup,3,12134,7755,4379,6699
+08-1,ab,True,False,read_ab_experiment,2,10764,5711,5053,4364
+09-1,join,True,False,read_metrics_sql,4,14008,10383,3625,4192
+10-1,metric,True,False,,1,3782,1637,2145,4118
+11-1,ab,True,False,read_ab_experiment,2,10544,5711,4833,4229
+12-1,setup,True,False,read_setup,3,12505,7755,4750,6658
