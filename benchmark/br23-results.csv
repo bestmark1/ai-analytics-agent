@@ -1,0 +1,14 @@
+run,slot,action,tools,total,cached,uncached
+BR-22,03-1,stop,read_ab_experiment run_ab,10574,5711,4863
+BR-22,08-1,answer,read_ab_experiment run_ab,10764,5711,5053
+BR-22,11-1,stop,read_ab_experiment run_ab,10544,5711,4833
+BR-23a,03-1,stop,run_ab,4247,1743,2504
+BR-23a,08-1,stop,run_ab,4289,1743,2546
+BR-23a,11-1,stop,run_ab,4072,1743,2329
+BR-23a,13-1,stop,run_ab,4122,1743,2379
+BR-23a,14-1,answer,read_ab_experiment,6921,1742,5179
+BR-23b,03-1,stop,run_ab,4390,1818,2572
+BR-23b,08-1,answer,run_ab,4402,1818,2584
+BR-23b,11-1,stop,run_ab,4228,1818,2410
+BR-23b,13-1,stop,run_ab,4285,1818,2467
+BR-23b,14-1,answer,read_ab_experiment,7046,1817,5229

@@ -2651,3 +2651,19 @@ def test_skill_specialist_references():
         assert path in core
         text = (skill / path).read_text()
         assert all(term in text for term in terms)
+
+
+def test_ab_ready_result_and_design_routes():
+    core = (ROOT / "skill/SKILL.md").read_text()
+    assert "готового результата `run_ab`" in core
+    assert "без загрузки протокола" in core
+    assert "проектирования" in core and "references/ab-experiment.md" in core
+    for term in ("decision.window_bounds_utc", "decision.launch=true", "itt_verified", "srm_passed"):
+        assert term in core
+
+
+def test_ab_report_distinguishes_readiness_from_release():
+    core = (ROOT / "skill/SKILL.md").read_text()
+    assert "статистическую готовность" in core
+    assert "независимая проверка" in core
+    assert "причину своими словами" in core
