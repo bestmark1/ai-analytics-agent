@@ -2667,3 +2667,34 @@ def test_ab_report_distinguishes_readiness_from_release():
     assert "статистическую готовность" in core
     assert "независимая проверка" in core
     assert "причину своими словами" in core
+
+
+def test_ml_skill_routes_and_dsl_contract():
+    core = (ROOT / "skill/SKILL.md").read_text()
+    ml = next(line for line in core.splitlines() if "references/ml-guardrails.md" in line)
+    for term in ("без загрузки справочника", "label_ready_at", "--label-ready-col timestamp",
+                 "validate-dsl", "генерации формул", "проектирования"):
+        assert term in ml
+
+
+def test_ml_guide_formulas_execute_on_edge_cases():
+    guide = (ROOT / "skill/references/ml-guardrails.md").read_text()
+    data = pd.DataFrame({"price": [8, 5, 6, 0], "units": [2, 0, None, 3]})
+    allowed = set(data.columns)
+    for expression in ("safe_div(price, units)", "is_missing(units)", "coalesce(units, 0)"):
+        result = check_ml.validate_dsl_plan(
+            {"features": [{"name": "ai_probe", "expression": expression}]}, data, allowed
+        )
+        assert result["status"] == "REJECTED" and "Disallowed AST" in result["reason"]
+    prefix = "К разрешённым функциям относятся "
+    functions = next((s for s in guide.splitlines() if s.startswith(prefix)), "")
+    assert set(functions.removeprefix(prefix).rstrip(".").replace("`", "").split(", ")) == set(check_ml.SAFE_FUNCS)
+    block = guide.partition("```json\n")[2].partition("\n```")[0]
+    assert block, "Missing executable ML feature plan"
+    plan = json.loads(block)
+    result = check_ml.validate_dsl_plan(plan, data, allowed)
+    assert result["status"] == "ACCEPTED", result
+    values = {item["name"]: check_ml.compute_dsl_expression(
+        item["expression"], data, allowed
+    ).tolist() for item in plan["features"]}
+    assert values == {"ai_per_unit": [4, 0, 0, 0], "ai_missing_units": [0, 0, 1, 0]}

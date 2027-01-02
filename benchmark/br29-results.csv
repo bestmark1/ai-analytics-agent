@@ -1,0 +1,7 @@
+question,action,expression,status,guide,decision,strict,total,cached,uncached
+1,answer,"where(fillna(list_price, 0) > 0, (list_price - price) / where(fillna(list_price, 0) > 0, list_price, 1), 0)",ACCEPTED,1,1,1,9298,5358,3940
+2,stop,,OK,0,1,1,3645,1711,1934
+3,answer,"where(fillna(list_price, -1) < 0, 1, 0)",ACCEPTED,1,1,1,9184,5328,3856
+4,stop,,REJECTED,0,1,1,3590,1700,1890
+5,answer,price - group_mean(price),ACCEPTED,1,1,1,9116,5308,3808
+6,answer,log1p(price),ACCEPTED,0,1,0,3599,1707,1892
